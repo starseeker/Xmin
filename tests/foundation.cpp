@@ -3417,11 +3417,19 @@ bool
 test_true_color()
 {
     const auto red = xmin::server::parse_color("Red");
+    const auto linen = xmin::server::parse_color("linen");
+    const auto ivory = xmin::server::parse_color("ivory");
     const auto compact = xmin::server::parse_color("#0f8");
     const auto precise = xmin::server::parse_color("#123456789abc");
     return expect(red && red->red == 0xffff && red->green == 0 &&
                       red->blue == 0,
                   "named color parsing failed") &&
+        expect(linen && linen->red == 0xfafa && linen->green == 0xf0f0 &&
+                      linen->blue == 0xe6e6,
+               "X11 linen color parsing failed") &&
+        expect(ivory && ivory->red == 0xffff && ivory->green == 0xffff &&
+                      ivory->blue == 0xf0f0,
+               "X11 ivory color parsing failed") &&
         expect(compact && compact->red == 0 && compact->green == 0xffff &&
                       compact->blue == 0x8888,
                "compact hexadecimal color parsing failed") &&

@@ -84,6 +84,7 @@ target_include_directories(xmin_qt_x11
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/src"
     "${PROJECT_SOURCE_DIR}/src/server/include"
 )
 target_link_libraries(xmin_qt_x11 PRIVATE Xmin::platform Threads::Threads)

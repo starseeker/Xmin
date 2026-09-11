@@ -54,6 +54,8 @@ target_include_directories(xmin_server_core
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>"
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}/src"
 )
 xmin_enable_warnings(xmin_server_core)
 target_link_libraries(xmin_server_core PUBLIC Xmin::platform Xmin::pixman)

@@ -1,5 +1,6 @@
 #include "xmin/server/color.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <string>
@@ -8,28 +9,13 @@ namespace xmin::server {
 namespace {
 
 struct NamedColor {
-    std::string_view name;
-    RgbColor color;
+    const char *name;
+    std::uint32_t rgb;
 };
 
-constexpr std::array<NamedColor, 16> named_colors{{
-    {"black", {0x0000, 0x0000, 0x0000}},
-    {"silver", {0xc0c0, 0xc0c0, 0xc0c0}},
-    {"gray", {0x8080, 0x8080, 0x8080}},
-    {"white", {0xffff, 0xffff, 0xffff}},
-    {"maroon", {0x8080, 0x0000, 0x0000}},
-    {"red", {0xffff, 0x0000, 0x0000}},
-    {"purple", {0x8080, 0x0000, 0x8080}},
-    {"fuchsia", {0xffff, 0x0000, 0xffff}},
-    {"green", {0x0000, 0x8080, 0x0000}},
-    {"lime", {0x0000, 0xffff, 0x0000}},
-    {"olive", {0x8080, 0x8080, 0x0000}},
-    {"yellow", {0xffff, 0xffff, 0x0000}},
-    {"navy", {0x0000, 0x0000, 0x8080}},
-    {"blue", {0x0000, 0x0000, 0xffff}},
-    {"teal", {0x0000, 0x8080, 0x8080}},
-    {"aqua", {0x0000, 0xffff, 0xffff}},
-}};
+constexpr NamedColor named_colors[]{
+#include "x11_colors.inc"
+};
 
 std::optional<std::uint16_t>
 hex_component(std::string_view digits)
@@ -76,13 +62,19 @@ parse_color(std::string_view name)
         if (!std::isspace(byte))
             normalized.push_back(static_cast<char>(std::tolower(byte)));
     }
-    if (normalized == "grey")
-        normalized = "gray";
-    for (const auto &candidate : named_colors) {
-        if (candidate.name == normalized)
-            return candidate.color;
-    }
-    return std::nullopt;
+    const auto found = std::lower_bound(
+        std::begin(named_colors), std::end(named_colors), normalized,
+        [](const NamedColor &candidate, const std::string &wanted) {
+            return std::string_view(candidate.name) < wanted;
+        });
+    if (found == std::end(named_colors) || found->name != normalized)
+        return std::nullopt;
+
+    return RgbColor{
+        static_cast<std::uint16_t>((found->rgb >> 16U) * 0x0101U),
+        static_cast<std::uint16_t>(((found->rgb >> 8U) & 0xffU) * 0x0101U),
+        static_cast<std::uint16_t>((found->rgb & 0xffU) * 0x0101U),
+    };
 }
 
 std::uint32_t
