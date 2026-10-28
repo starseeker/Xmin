@@ -518,7 +518,8 @@ Connection::encode_event(const ClientEvent &event) const
     }
 
     if (const auto *notify = std::get_if<SelectionNotifyEvent>(&event)) {
-        writer.u8(31); // SelectionNotify
+        writer.u8(static_cast<std::uint8_t>(
+            31 | (notify->synthetic ? 0x80U : 0U))); // SelectionNotify
         writer.u8(0);
         writer.u16(notify->sequence);
         writer.u32(notify->time);
@@ -2754,6 +2755,28 @@ Connection::handle_send_event(const RequestContext &context)
         return send_error(context.order, bad_window, context.opcode,
                           context.sequence, *requested_destination);
     const std::uint8_t event_type = context.request[12] & 0x7fU;
+    const auto deliver = [&](const ClientEvent &event) {
+        const auto delivered = server_.deliver_sent_event(
+            destination, *event_mask, context.data != 0, event);
+        if (delivered == EventDelivery::queue_full)
+            return send_error(context.order, bad_alloc, context.opcode,
+                              context.sequence);
+        return Result<void>::success();
+    };
+    WireReader event_reader(context.request.data() + 16, 28, context.order);
+    if (event_type == 31) { // SelectionNotify
+        const auto time = event_reader.u32();
+        const auto requestor = event_reader.u32();
+        const auto selection = event_reader.u32();
+        const auto target = event_reader.u32();
+        const auto property = event_reader.u32();
+        if (!time || !requestor || !selection || !target || !property)
+            return malformed("truncated SelectionNotify event");
+        SelectionNotifyEvent event{
+            *time, *requestor, *selection, *target, *property};
+        event.synthetic = true;
+        return deliver(event);
+    }
     const std::uint8_t format = context.request[13];
     if (event_type != 33)
         return send_error(context.order, bad_value, context.opcode,
@@ -2762,7 +2785,6 @@ Connection::handle_send_event(const RequestContext &context)
         return send_error(context.order, bad_value, context.opcode,
                           context.sequence, format);
 
-    WireReader event_reader(context.request.data() + 16, 28, context.order);
     const auto event_window = event_reader.u32();
     const auto event_type_atom = event_reader.u32();
     if (!event_window || !event_type_atom)
@@ -2793,12 +2815,7 @@ Connection::handle_send_event(const RequestContext &context)
         }
     }
 
-    const auto delivered = server_.deliver_client_message(
-        destination, *event_mask, context.data != 0, event);
-    if (delivered == EventDelivery::queue_full)
-        return send_error(context.order, bad_alloc, context.opcode,
-                          context.sequence);
-    return Result<void>::success();
+    return deliver(event);
 }
 
 Result<void>

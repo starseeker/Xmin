@@ -31,6 +31,7 @@ struct SelectionNotifyEvent {
     std::uint32_t target = 0;
     std::uint32_t property = 0;
     std::uint16_t sequence = 0;
+    bool synthetic = false;
 };
 
 struct ClientMessageEvent {

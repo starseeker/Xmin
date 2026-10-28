@@ -4601,6 +4601,14 @@ ServerState::deliver_client_message(std::uint32_t destination,
                                     bool propagate,
                                     const ClientMessageEvent &event)
 {
+    return deliver_sent_event(destination, event_mask, propagate, event);
+}
+
+EventDelivery
+ServerState::deliver_sent_event(std::uint32_t destination,
+                                std::uint32_t event_mask, bool propagate,
+                                const ClientEvent &event)
+{
     auto *candidate = window(destination);
     while (candidate != nullptr) {
         std::vector<std::uint32_t> recipients;

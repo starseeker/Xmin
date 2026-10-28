@@ -917,6 +917,9 @@ public:
     [[nodiscard]] EventDelivery convert_selection(
         std::uint32_t client, std::uint32_t requestor, AtomId selection,
         AtomId target, AtomId property, std::uint32_t time);
+    [[nodiscard]] EventDelivery deliver_sent_event(
+        std::uint32_t destination, std::uint32_t event_mask, bool propagate,
+        const ClientEvent &event);
     [[nodiscard]] EventDelivery deliver_client_message(
         std::uint32_t destination, std::uint32_t event_mask, bool propagate,
         const ClientMessageEvent &event);

@@ -373,6 +373,48 @@ test_connection_event_reply_order(xmin::server::ByteOrder order)
         return false;
     }
 
+    xmin::server::WindowRecord destination;
+    destination.id = window;
+    destination.parent = xmin::server::root_window_id;
+    destination.width = 1;
+    destination.height = 1;
+    if (!expect(server.add_window(std::move(destination), owner),
+                "selection response window insertion failed")) {
+        return false;
+    }
+    std::uint16_t sequence = 2;
+    for (const auto response_property : {0U, property}) {
+        xmin::server::WireWriter send_event(order);
+        send_event.u8(static_cast<std::uint8_t>(
+            xmin::server::CoreOpcode::SendEvent));
+        send_event.u8(0);
+        send_event.u16(11);
+        send_event.u32(window);
+        send_event.u32(0);
+        send_event.u8(31); // SelectionNotify
+        send_event.u8(0);
+        send_event.u16(0);
+        send_event.u32(time);
+        send_event.u32(requestor);
+        send_event.u32(selection);
+        send_event.u32(target);
+        send_event.u32(response_property);
+        send_event.pad(8);
+        if (!expect(write_exact(peer.get(), send_event.data().data(),
+                                send_event.size()) &&
+                        connection.on_readable() && connection.on_writable(),
+                    "synthetic selection response dispatch failed") ||
+            !expect(read_exact(peer.get(), output.data(), record_bytes),
+                    "synthetic selection response read failed") ||
+            !expect(output[0] == (31 | 0x80U) && word(2) == sequence &&
+                        dword(4) == time && dword(8) == requestor &&
+                        dword(12) == selection && dword(16) == target &&
+                        dword(20) == response_property,
+                    "synthetic selection response fields are wrong")) {
+            return false;
+        }
+        ++sequence;
+    }
     return true;
 }
 
