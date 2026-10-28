@@ -240,8 +240,9 @@ read_exact(int descriptor, std::uint8_t *bytes, std::size_t size)
 }
 
 bool
-test_connection_event_reply_order()
+test_connection_event_reply_order(xmin::server::ByteOrder order)
 {
+    const bool little = order == xmin::server::ByteOrder::little;
     constexpr std::uint32_t owner = 0x00200000;
     int descriptors[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors) != 0) {
@@ -263,8 +264,8 @@ test_connection_event_reply_order()
     }
 
     std::array<std::uint8_t, 12> setup{};
-    setup[0] = static_cast<std::uint8_t>('l');
-    setup[2] = 11;
+    setup[0] = static_cast<std::uint8_t>(little ? 'l' : 'B');
+    setup[little ? 2 : 3] = 11;
     if (!expect(write_exact(peer.get(), setup.data(), setup.size()) &&
                     connection.on_readable() && connection.on_writable(),
                 "connection-order setup failed")) {
@@ -277,9 +278,10 @@ test_connection_event_reply_order()
                 "connection-order setup reply failed")) {
         return false;
     }
-    const std::size_t setup_size = static_cast<std::size_t>(
-        setup_prefix[6] | (static_cast<std::uint16_t>(setup_prefix[7]) << 8)) *
-        4U;
+    xmin::server::WireReader prefix_reader(
+        setup_prefix.data() + 6, 2, order);
+    const std::size_t setup_size =
+        static_cast<std::size_t>(*prefix_reader.u16()) * 4U;
     std::vector<std::uint8_t> setup_payload(setup_size);
     if (!expect(read_exact(
                     peer.get(), setup_payload.data(), setup_payload.size()),
@@ -294,21 +296,84 @@ test_connection_event_reply_order()
                 "connection-order event setup failed")) {
         return false;
     }
-    const std::array<std::uint8_t, 4> get_input_focus{43, 0, 1, 0};
+    constexpr std::uint32_t time = 0x12345678;
+    constexpr std::uint32_t selection = 1; // PRIMARY
+    constexpr std::uint32_t target = 31; // STRING
+    constexpr std::uint32_t property = 0x11223344;
+    constexpr std::uint32_t window = owner + 1;
+    constexpr std::uint32_t requestor = 0x00400001;
+    if (!expect(server.queue_client_event(
+                    owner, xmin::server::SelectionClearEvent{
+                        time, window, selection}) &&
+                    server.queue_client_event(
+                        owner, xmin::server::SelectionRequestEvent{
+                            time, window, requestor, selection, target,
+                            property}) &&
+                    server.queue_client_event(
+                        owner, xmin::server::SelectionNotifyEvent{
+                            time, requestor, selection, target, property}),
+                "selection wire event setup failed")) {
+        return false;
+    }
+    const std::array<std::uint8_t, 4> get_input_focus{
+        43, 0, static_cast<std::uint8_t>(little ? 1 : 0),
+        static_cast<std::uint8_t>(little ? 0 : 1)};
     if (!expect(write_exact(peer.get(), get_input_focus.data(),
                             get_input_focus.size()) &&
                     connection.on_readable() && connection.on_writable(),
                 "connection-order request dispatch failed")) {
         return false;
     }
-    std::array<std::uint8_t, 64> output{};
-    return expect(read_exact(peer.get(), output.data(), output.size()),
-                  "connection-order output read failed") &&
-        expect(output[0] == 34 && output[32] == 1,
-               "an event was written after a newer reply") &&
-        expect(output[2] == 0 && output[3] == 0 &&
-                   output[34] == 1 && output[35] == 0,
-               "connection-order response sequences are wrong");
+    // Four core events followed by one reply must occupy five 32-byte
+    // records; truncated selection events would desynchronize the stream.
+    constexpr std::size_t record_bytes = 32;
+    constexpr std::size_t event_count = 4;
+    std::array<std::uint8_t, record_bytes * (event_count + 1)> output{};
+    if (!expect(read_exact(peer.get(), output.data(), output.size()),
+                "connection-order output read failed")) {
+        return false;
+    }
+    const auto word = [&](std::size_t offset) {
+        xmin::server::WireReader reader(output.data() + offset, 2, order);
+        return reader.u16();
+    };
+    const auto dword = [&](std::size_t offset) {
+        xmin::server::WireReader reader(output.data() + offset, 4, order);
+        return reader.u32();
+    };
+    constexpr std::size_t clear_offset = record_bytes;
+    constexpr std::size_t request_offset = 2 * record_bytes;
+    constexpr std::size_t notify_offset = 3 * record_bytes;
+    constexpr std::size_t reply_offset = event_count * record_bytes;
+    if (!(expect(output[0] == 34 && output[clear_offset] == 29 &&
+                      output[request_offset] == 30 &&
+                      output[notify_offset] == 31 && output[reply_offset] == 1,
+                  "core event framing or reply ordering is wrong") &&
+        expect(word(clear_offset + 2) == 0 &&
+                   word(request_offset + 2) == 0 &&
+                   word(notify_offset + 2) == 0 && word(reply_offset + 2) == 1,
+               "connection-order response sequences are wrong") &&
+        expect(dword(clear_offset + 4) == time &&
+                   dword(clear_offset + 8) == window &&
+                   dword(clear_offset + 12) == selection,
+               "SelectionClear wire fields are wrong") &&
+        expect(dword(request_offset + 4) == time &&
+                   dword(request_offset + 8) == window &&
+                   dword(request_offset + 12) == requestor &&
+                   dword(request_offset + 16) == selection &&
+                   dword(request_offset + 20) == target &&
+                   dword(request_offset + 24) == property,
+               "SelectionRequest wire fields are wrong") &&
+        expect(dword(notify_offset + 4) == time &&
+                   dword(notify_offset + 8) == requestor &&
+                   dword(notify_offset + 12) == selection &&
+                   dword(notify_offset + 16) == target &&
+                   dword(notify_offset + 20) == property,
+               "SelectionNotify wire fields are wrong"))) {
+        return false;
+    }
+
+    return true;
 }
 
 bool
@@ -5581,7 +5646,10 @@ main()
             test_wire_order(xmin::server::ByteOrder::big) &&
             test_property_byte_order() &&
             test_atoms_and_resources() && test_unique_fd() &&
-            test_connection_event_reply_order() &&
+            test_connection_event_reply_order(
+                xmin::server::ByteOrder::little) &&
+            test_connection_event_reply_order(
+                xmin::server::ByteOrder::big) &&
             test_shared_server_state() && test_property_notifications() &&
             test_passive_grabs() &&
             test_input_routing() && test_key_repeat_timers() &&

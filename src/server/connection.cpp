@@ -513,6 +513,7 @@ Connection::encode_event(const ClientEvent &event) const
         writer.u32(request->selection);
         writer.u32(request->target);
         writer.u32(request->property);
+        writer.pad(4);
         return writer.data();
     }
 
@@ -525,7 +526,7 @@ Connection::encode_event(const ClientEvent &event) const
         writer.u32(notify->selection);
         writer.u32(notify->target);
         writer.u32(notify->property);
-        writer.pad(4);
+        writer.pad(8);
         return writer.data();
     }
 
