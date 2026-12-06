@@ -181,10 +181,10 @@ importer = "tools/import-pixman.sh"
 
 [[source]]
 name = "osmesa"
-revision = "13b14a95b470fac7022844ea91443f39a0fbdbf8"
+revision = "3cd406a95a6d0e7b9b4d916f15fda620805378f0"
 url = "https://github.com/starseeker/osmesa"
-tree = "257f33229e044ea20b67e7abc10e81d0dbe171a0"
-archive_sha256 = "cb9dbc28f01f7098d7637282b9dd6e9ba83447e4e82b83dd8bd99cd77ba60fe3"
+tree = "9146febb4499c67bdf58a9591a19a6c9d75fe8ff"
+archive_sha256 = "efe44bbdf3c27283b3d0962d8c8a58cd3aad810c3a98c71e89d5479b03ca69f2"
 status = "optional-import"
 local_path = "third_party/osmesa"
 retained_paths = [

@@ -39,6 +39,7 @@ set(xmin_osmesa_source_files
   main/hint.c
   main/histogram.c
   main/image.c
+  main/image_layout.c
   main/imports.c
   main/light.c
   main/lines.c
@@ -133,6 +134,7 @@ set(xmin_osmesa_source_files
   swrast/s_points.c
   swrast/s_readpix.c
   swrast/s_span.c
+  swrast/s_span_clip.c
   swrast/s_stencil.c
   swrast/s_texcombine.c
   swrast/s_texfilter.c

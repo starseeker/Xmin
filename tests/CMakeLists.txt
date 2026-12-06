@@ -379,6 +379,25 @@ if(TARGET Xmin::gl_client)
   xmin_enable_warnings(xmin_osmesa_coexist)
   add_test(NAME xmin.osmesa-coexist COMMAND xmin_osmesa_coexist)
 
+  add_executable(xmin_osmesa_display_list_lifetime
+    glx/osmesa_display_list_lifetime.c)
+  target_compile_features(xmin_osmesa_display_list_lifetime PRIVATE c_std_11)
+  target_include_directories(xmin_osmesa_display_list_lifetime PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/osmesa/src"
+    "${PROJECT_SOURCE_DIR}/third_party/osmesa/src/main"
+    "${PROJECT_SOURCE_DIR}/third_party/osmesa/src/glapi")
+  target_compile_definitions(xmin_osmesa_display_list_lifetime PRIVATE THREADS)
+  if(WIN32)
+    target_compile_definitions(xmin_osmesa_display_list_lifetime PRIVATE WIN32_THREADS)
+  else()
+    target_compile_definitions(xmin_osmesa_display_list_lifetime PRIVATE PTHREADS)
+  endif()
+  target_link_libraries(xmin_osmesa_display_list_lifetime PRIVATE
+    Xmin::gl_client Threads::Threads)
+  xmin_enable_warnings(xmin_osmesa_display_list_lifetime)
+  add_test(NAME xmin.osmesa-display-list-lifetime
+    COMMAND xmin_osmesa_display_list_lifetime)
+
   add_executable(xmin_osmesa_separate glx/osmesa_separate.c)
   target_compile_features(xmin_osmesa_separate PRIVATE c_std_11)
   target_link_libraries(xmin_osmesa_separate PRIVATE Xmin::gl_client)

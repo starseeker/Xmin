@@ -247,10 +247,10 @@ interpolate_colors(SWspan *span)
 	    GLubyte(*rgba)[4] = span->array->color.sz1.rgba;
 	    if (span->interpMask & SPAN_FLAT) {
 		GLubyte color[4];
-		color[RCOMP] = FixedToInt(span->red);
-		color[GCOMP] = FixedToInt(span->green);
-		color[BCOMP] = FixedToInt(span->blue);
-		color[ACOMP] = FixedToInt(span->alpha);
+		color[RCOMP] = (GLubyte)FixedToInt(span->red);
+		color[GCOMP] = (GLubyte)FixedToInt(span->green);
+		color[BCOMP] = (GLubyte)FixedToInt(span->blue);
+		color[ACOMP] = (GLubyte)FixedToInt(span->alpha);
 		for (i = 0; i < n; i++) {
 		    COPY_4UBV(rgba[i], color);
 		}
@@ -280,10 +280,10 @@ interpolate_colors(SWspan *span)
 	    GLushort(*rgba)[4] = span->array->color.sz2.rgba;
 	    if (span->interpMask & SPAN_FLAT) {
 		GLushort color[4];
-		color[RCOMP] = FixedToInt(span->red);
-		color[GCOMP] = FixedToInt(span->green);
-		color[BCOMP] = FixedToInt(span->blue);
-		color[ACOMP] = FixedToInt(span->alpha);
+		color[RCOMP] = (GLushort)FixedToInt(span->red);
+		color[GCOMP] = (GLushort)FixedToInt(span->green);
+		color[BCOMP] = (GLushort)FixedToInt(span->blue);
+		color[ACOMP] = (GLushort)FixedToInt(span->alpha);
 		for (i = 0; i < n; i++) {
 		    COPY_4V(rgba[i], color);
 		}
@@ -321,7 +321,7 @@ interpolate_colors(SWspan *span)
 	    b = span->blue;
 	    a = span->alpha;
 	    if (span->interpMask & SPAN_FLAT) {
-		dr = dg = db = da = 0.0;
+		dr = dg = db = da = 0.0F;
 	    } else {
 		dr = span->redStep;
 		dg = span->greenStep;
@@ -868,62 +868,16 @@ stipple_polygon_span(GLcontext *ctx, SWspan *span)
  * Return:   GL_TRUE   some pixels still visible
  *           GL_FALSE  nothing visible
  */
-static INLINE GLuint
-clip_span(GLcontext *ctx, SWspan *span)
+static INLINE GLboolean
+clip_span(const GLcontext *ctx, SWspan *span)
 {
-    const GLint xmin = ctx->DrawBuffer->_Xmin;
-    const GLint xmax = ctx->DrawBuffer->_Xmax;
-    const GLint ymin = ctx->DrawBuffer->_Ymin;
-    const GLint ymax = ctx->DrawBuffer->_Ymax;
-
-    if (span->arrayMask & SPAN_XY) {
-	/* arrays of x/y pixel coords */
-	const GLint *x = span->array->x;
-	const GLint *y = span->array->y;
-	const GLint n = span->end;
-	GLubyte *mask = span->array->mask;
-	GLint i;
-	if (span->arrayMask & SPAN_MASK) {
-	    /* note: using & intead of && to reduce branches */
-	    for (i = 0; i < n; i++) {
-		mask[i] &= (x[i] >= xmin) & (x[i] < xmax)
-			   & (y[i] >= ymin) & (y[i] < ymax);
-	    }
-	} else {
-	    /* note: using & intead of && to reduce branches */
-	    for (i = 0; i < n; i++) {
-		mask[i] = (x[i] >= xmin) & (x[i] < xmax)
-			  & (y[i] >= ymin) & (y[i] < ymax);
-	    }
-	}
-	return GL_TRUE;  /* some pixels visible */
-    } else {
-	/* horizontal span of pixels */
-	const GLint x = span->x;
-	const GLint y = span->y;
-	const GLint n = span->end;
-
-	/* Trivial rejection tests */
-	if (y < ymin || y >= ymax || x + n <= xmin || x >= xmax) {
-	    span->end = 0;
-	    return GL_FALSE;  /* all pixels clipped */
-	}
-
-	/* Clip to the left */
-	if (x < xmin) {
-	    ASSERT(x + n > xmin);
-	    span->writeAll = GL_FALSE;
-	    _mesa_bzero(span->array->mask, (xmin - x) * sizeof(GLubyte));
-	}
-
-	/* Clip to right */
-	if (x + n > xmax) {
-	    ASSERT(x < xmax);
-	    span->end = xmax - x;
-	}
-
-	return GL_TRUE;  /* some pixels visible */
-    }
+    const GLframebuffer *fb = ctx->DrawBuffer;
+    /* Keep the common wholly visible horizontal span inline. */
+    if (!(span->arrayMask & SPAN_XY) && span->x >= fb->_Xmin &&
+        (int64_t) span->x + span->end <= fb->_Xmax &&
+        span->y >= fb->_Ymin && span->y < fb->_Ymax)
+        return GL_TRUE;
+    return _swrast_clip_span(ctx, span);
 }
 
 
@@ -935,8 +889,19 @@ clip_span(GLcontext *ctx, SWspan *span)
  * to their original values before returning.
  */
 void
-_swrast_write_index_span(GLcontext *ctx, SWspan *span)
+_swrast_write_index_span(GLcontext *ctx, SWspan *inputSpan)
 {
+    SWspan clippedSpan;
+    SWspan *span = inputSpan;
+
+    if (span->end > MAX_WIDTH)
+        return;
+    /* Left clipping advances interpolants. Preserve the rasterizer's
+     * originals, which can be reused when it emits the next row. */
+    if (!(span->arrayMask & SPAN_XY) && span->x < ctx->DrawBuffer->_Xmin) {
+        clippedSpan = *span;
+        span = &clippedSpan;
+    }
     const SWcontext *swrast = SWRAST_CONTEXT(ctx);
     const GLbitfield origInterpMask = span->interpMask;
     const GLbitfield origArrayMask = span->arrayMask;
@@ -956,11 +921,8 @@ _swrast_write_index_span(GLcontext *ctx, SWspan *span)
     }
 
     /* Clipping */
-    if ((swrast->_RasterMask & CLIP_BIT) || (span->primitive != GL_POLYGON)) {
-	if (!clip_span(ctx, span)) {
-	    return;
-	}
-    }
+    if (!clip_span(ctx, span))
+        return;
 
     /* Depth bounds test */
     if (ctx->Depth.BoundsTest && ctx->DrawBuffer->Visual.depthBits > 0) {
@@ -1310,7 +1272,7 @@ shade_texture_span(GLcontext *ctx, SWspan *span)
 	inputsRead = ctx->FragmentProgram._Current->Base.InputsRead;
     } else {
 	/* XXX we could be a bit smarter about this */
-	inputsRead = ~0;
+	inputsRead = ~0u;
     }
 
     if ((inputsRead & FRAG_BIT_COL0) && (span->interpMask & SPAN_RGBA))
@@ -1379,10 +1341,21 @@ shade_texture_span(GLcontext *ctx, SWspan *span)
  * to their original values before returning.
  */
 void
-_swrast_write_rgba_span(GLcontext *ctx, SWspan *span)
+_swrast_write_rgba_span(GLcontext *ctx, SWspan *inputSpan)
 {
+    SWspan clippedSpan;
+    SWspan *span = inputSpan;
+
+    if (span->end > MAX_WIDTH)
+        return;
+    /* Left clipping advances interpolants. Preserve the rasterizer's
+     * originals, which can be reused when it emits the next row. */
+    if (!(span->arrayMask & SPAN_XY) && span->x < ctx->DrawBuffer->_Xmin) {
+        clippedSpan = *span;
+        span = &clippedSpan;
+    }
     const SWcontext *swrast = SWRAST_CONTEXT(ctx);
-    const GLuint colorMask = *((GLuint *) ctx->Color.ColorMask);
+    GLuint colorMask;
     const GLbitfield origInterpMask = span->interpMask;
     const GLbitfield origArrayMask = span->arrayMask;
     const GLenum chanType = span->array->ChanType;
@@ -1392,6 +1365,8 @@ _swrast_write_rgba_span(GLcontext *ctx, SWspan *span)
     struct gl_framebuffer *fb = ctx->DrawBuffer;
     GLuint output;
     GLboolean deferredTexture;
+
+    memcpy(&colorMask, ctx->Color.ColorMask, sizeof(colorMask));
 
     /*
     printf("%s()  interp 0x%x  array 0x%x\n", __func__,
@@ -1444,11 +1419,8 @@ _swrast_write_rgba_span(GLcontext *ctx, SWspan *span)
     }
 
     /* Clip to window/scissor box */
-    if ((swrast->_RasterMask & CLIP_BIT) || (span->primitive != GL_POLYGON)) {
-	if (!clip_span(ctx, span)) {
-	    return;
-	}
-    }
+    if (!clip_span(ctx, span))
+        return;
 
 #ifdef DEBUG
     /* Make sure all fragments are within window bounds */

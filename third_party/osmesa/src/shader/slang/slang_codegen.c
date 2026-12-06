@@ -49,6 +49,7 @@
 #include "slang_compile.h"
 #include "slang_label.h"
 #include "slang_mem.h"
+#include "slang_alloc.h"
 #include "slang_simplify.h"
 #include "slang_emit.h"
 #include "slang_vartable.h"
@@ -88,8 +89,8 @@ is_sampler_type(const slang_fully_specified_type *t)
 static char *
 qualify_uniform_name(const char *prefix, const char *field)
 {
-    const size_t prefix_len = strlen(prefix);
-    const size_t field_len = strlen(field);
+    const GLuint prefix_len = (GLuint)strlen(prefix);
+    const GLuint field_len = (GLuint)strlen(field);
     char *name = (char *) _slang_alloc(prefix_len + field_len + 2);
 
     if (name)
@@ -98,73 +99,132 @@ qualify_uniform_name(const char *prefix, const char *field)
 }
 
 
-/**
- * Recursively add the basic leaves of a user-defined uniform structure.
- * The OpenGL API exposes structure uniforms by their qualified leaf names,
- * not by the aggregate name.
- */
-static GLboolean
-add_uniform_struct(struct gl_program *prog, const slang_type_specifier *spec,
-		   const char *prefix)
+static const slang_type_specifier *
+uniform_element_type(const slang_type_specifier *spec)
 {
-    GLuint i;
-
-    assert(spec->type == SLANG_SPEC_STRUCT);
-    for (i = 0; i < spec->_struct->fields->num_variables; i++) {
-	const slang_variable *field = spec->_struct->fields->variables[i];
-	const char *field_name = (const char *) field->a_name;
-	char *name = qualify_uniform_name(prefix, field_name);
-	GLenum datatype;
-	GLint location;
-	GLint size;
-
-	if (!name)
-	    return GL_FALSE;
-	if (field->array_len) {
-	    /* Keep rejecting arrays until the array-location API path can
-	     * represent them without changing existing uniform-array behavior.
-	     */
-	    return GL_FALSE;
-	}
-	if (field->type.specifier.type == SLANG_SPEC_STRUCT) {
-	    if (!add_uniform_struct(prog, &field->type.specifier, name))
-		return GL_FALSE;
-	    continue;
-	}
-
-	datatype = _slang_gltype_from_specifier(&field->type.specifier);
-	if (datatype == GL_NONE)
-	    return GL_FALSE;
-	if (is_sampler_type(&field->type)) {
-	    location = _mesa_add_sampler(prog->Parameters, name, datatype);
-	} else {
-	    size = _slang_sizeof_type_specifier(&field->type.specifier);
-	    location = _mesa_add_uniform(prog->Parameters, name, size, datatype);
-	}
-	if (location < 0)
-	    return GL_FALSE;
-    }
-    return GL_TRUE;
+    return spec->type == SLANG_SPEC_ARRAY ? spec->_array : spec;
 }
 
-
-/**
- * Resolve a qualified basic uniform leaf to its program parameter storage.
- */
-static slang_ir_storage *
-uniform_leaf_storage(slang_assemble_ctx *A, const slang_typeinfo *type,
-		     const char *name)
+static char *
+index_uniform_name(const char *prefix, GLuint index)
 {
-    const GLint location = _mesa_lookup_parameter_index(A->program->Parameters,
-							 -1, name);
-    const GLint sampler = sampler_to_texture_index(type->spec.type);
-    const GLint size = _slang_sizeof_type_specifier(&type->spec);
+    char *name = (char *) _slang_alloc(strlen(prefix) + 24);
+    if (name) _mesa_sprintf(name, "%s[%u]", prefix, index);
+    return name;
+}
 
-    if (location < 0)
-	return NULL;
-    if (sampler >= 0)
-	return _slang_new_ir_storage(PROGRAM_SAMPLER, location, sampler);
-    return _slang_new_ir_storage(PROGRAM_UNIFORM, location, size);
+/* Arrays use one padded register span per element, including scalars. */
+static GLint
+uniform_size(const slang_type_specifier *spec, GLuint arraySize)
+{
+    GLuint size = _slang_sizeof_type_specifier(spec);
+    if (!size || size > INT_MAX - 3) return -1;
+    if (arraySize) {
+        size = (size + 3) & ~3u;
+        if (arraySize > INT_MAX / size) return -1;
+        size *= arraySize;
+    }
+    return size;
+}
+
+/* Structures are reflected as basic leaves. A basic array is one leaf;
+ * arrays of structures are recursively expanded into indexed member names.
+ */
+static GLint
+add_uniform_leaves(struct gl_program *prog, const slang_type_specifier *spec,
+                   GLuint arraySize, const char *prefix)
+{
+    const slang_type_specifier *base = uniform_element_type(spec);
+    GLuint i;
+    GLint location, first = -1, size;
+    GLenum datatype;
+    const char *name = prefix;
+    if (base->type == SLANG_SPEC_STRUCT) {
+        if (arraySize) {
+            for (i = 0; i < arraySize; i++) {
+                char *indexed = index_uniform_name(prefix, i);
+                if (!indexed) return -1;
+                location = add_uniform_leaves(prog, base, 0, indexed);
+                if (location < 0) return -1;
+                if (first < 0) first = location;
+            }
+        } else {
+            for (i = 0; i < base->_struct->fields->num_variables; i++) {
+                const slang_variable *field = base->_struct->fields->variables[i];
+                char *qualified = qualify_uniform_name(prefix, (char *) field->a_name);
+                if (!qualified) return -1;
+                location = add_uniform_leaves(prog, &field->type.specifier,
+                                              field->array_len, qualified);
+                if (location < 0) return -1;
+                if (first < 0) first = location;
+            }
+        }
+        return first;
+    }
+    if (arraySize) name = index_uniform_name(prefix, 0);
+    if (!name) return -1;
+    datatype = _slang_gltype_from_specifier(base);
+    size = uniform_size(base, arraySize);
+    if (datatype == GL_NONE || size < 0) return -1;
+    if (sampler_to_texture_index(base->type) >= 0)
+        return _mesa_add_sampler(prog->Parameters, name, datatype, arraySize);
+    return _mesa_add_uniform(prog->Parameters, name, size, datatype, arraySize);
+}
+
+/* Keep a structural declaration description for cross-stage type checks.
+ * Flattened leaf types alone cannot distinguish a struct from a struct array,
+ * or detect different field order and missing/renamed fields.
+ */
+static char *
+uniform_type_signature(const slang_type_specifier *spec, GLuint arraySize)
+{
+    const slang_type_specifier *base = uniform_element_type(spec);
+    char *signature = (char *) _slang_alloc(48);
+    GLuint i;
+    if (!signature) return NULL;
+    _mesa_sprintf(signature, "%u[%u]", (unsigned) base->type, arraySize);
+    if (base->type == SLANG_SPEC_STRUCT) {
+        signature = qualify_uniform_name(signature, base->_struct->a_name
+                                          ? (char *) base->_struct->a_name : "");
+        if (!signature) return NULL;
+        {
+            char *group = (char *) _slang_alloc(strlen(signature) + 2);
+            if (!group) return NULL;
+            _mesa_sprintf(group, "%s{", signature);
+            signature = group;
+        }
+        for (i = 0; i < base->_struct->fields->num_variables; i++) {
+            const slang_variable *field = base->_struct->fields->variables[i];
+            char *type = uniform_type_signature(&field->type.specifier, field->array_len);
+            char *qualified, *combined;
+            if (!type) return NULL;
+            qualified = qualify_uniform_name((char *) field->a_name, type);
+            if (!qualified) return NULL;
+            combined = qualify_uniform_name(signature, qualified);
+            if (!combined) return NULL;
+            signature = combined;
+        }
+        {
+            char *group = (char *) _slang_alloc(strlen(signature) + 2);
+            if (!group) return NULL;
+            _mesa_sprintf(group, "%s}", signature);
+            signature = group;
+        }
+    }
+    return signature;
+}
+
+static slang_ir_storage *
+uniform_leaf_storage(slang_assemble_ctx *A, const slang_type_specifier *spec,
+                     GLuint arraySize, const char *name)
+{
+    const slang_type_specifier *base = uniform_element_type(spec);
+    const GLint location = _mesa_lookup_uniform_location(A->program->Parameters, name);
+    const GLint sampler = sampler_to_texture_index(base->type);
+    const GLint size = uniform_size(base, arraySize);
+    if (location < 0 || size < 0) return NULL;
+    return _slang_new_ir_storage(sampler >= 0 ? PROGRAM_SAMPLER : PROGRAM_UNIFORM,
+                                 location, sampler >= 0 ? sampler : size);
 }
 
 
@@ -180,8 +240,11 @@ _slang_field_offset(const slang_type_specifier *spec, slang_atom field)
     GLuint i;
     for (i = 0; i < spec->_struct->fields->num_variables; i++) {
 	const slang_variable *v = spec->_struct->fields->variables[i];
-	const GLuint sz = _slang_sizeof_type_specifier(&v->type.specifier);
-	if (sz > 1) {
+        const GLint fieldSize = uniform_size(&v->type.specifier, v->array_len);
+        GLuint sz;
+        if (fieldSize < 0 || offset > INT_MAX - fieldSize - 3) return -1;
+        sz = fieldSize;
+	if (sz > 1 || v->array_len) {
 	    /* types larger than 1 float are register (4-float) aligned */
 	    offset = (offset + 3) & ~3;
 	}
@@ -287,7 +350,12 @@ _slang_sizeof_type_specifier(const slang_type_specifier *spec)
 	    break;
 	case SLANG_SPEC_STRUCT:
 	    sz = _slang_field_offset(spec, 0); /* special use */
-	    if (sz > 4) {
+	    /* Field addressing assumes a struct starts at the first component
+	     * of its register.  A scalar-sized struct must not share a packed
+	     * scalar temporary's register component. */
+	    if (sz == 1) {
+		sz = 2;
+	    } else if (sz > 4) {
 		sz = (sz + 3) & ~0x3; /* round up to multiple of four */
 	    }
 	    break;
@@ -314,7 +382,7 @@ _slang_sizeof_type_specifier(const slang_type_specifier *spec)
  * \param n  the IR node
  * \param var  the variable to associate with the IR node
  */
-static void
+static GLboolean
 _slang_attach_storage(slang_ir_node *n, slang_variable *var)
 {
     assert(n);
@@ -332,11 +400,13 @@ _slang_attach_storage(slang_ir_node *n, slang_variable *var)
 	} else {
 	    /* alloc new storage info */
 	    n->Store = _slang_new_ir_storage(PROGRAM_UNDEFINED, -1, -5);
+            if (!n->Store) return GL_FALSE;
 	    if (n->Var)
 		n->Var->aux = n->Store;
 	    assert(n->Var->aux);
 	}
     }
+    return GL_TRUE;
 }
 
 
@@ -547,7 +617,7 @@ static slang_ir_node *
 new_node3(slang_ir_opcode op,
 	  slang_ir_node *c0, slang_ir_node *c1, slang_ir_node *c2)
 {
-    slang_ir_node *n = (slang_ir_node *) _slang_alloc(sizeof(slang_ir_node));
+    slang_ir_node *n = (slang_ir_node *) _slang_alloc_ir(sizeof(slang_ir_node));
     if (n) {
 	n->Opcode = op;
 	n->Children[0] = c0;
@@ -603,10 +673,11 @@ new_float_literal(const float v[4], GLuint size)
 {
     slang_ir_node *n = new_node0(IR_FLOAT);
     assert(size <= 4);
+    if (!n) return NULL;
     COPY_4V(n->Value, v);
     /* allocate a storage object, but compute actual location (Index) later */
     n->Store = _slang_new_ir_storage(PROGRAM_CONSTANT, -1, size);
-    return n;
+    return n->Store ? n : NULL;
 }
 
 
@@ -686,24 +757,6 @@ new_break_if_true(slang_ir_node *loopNode, slang_ir_node *cond)
 }
 
 
-/**
- * Make new IR_CONT_IF_TRUE node.
- */
-static slang_ir_node *
-new_cont_if_true(slang_ir_node *loopNode, slang_ir_node *cond)
-{
-    slang_ir_node *n;
-    assert(loopNode);
-    assert(loopNode->Opcode == IR_LOOP);
-    n = new_node1(IR_CONT_IF_TRUE, cond);
-    if (n) {
-	/* insert this node at head of linked list */
-	n->List = loopNode->List;
-	loopNode->List = n;
-    }
-    return n;
-}
-
 
 static slang_ir_node *
 new_cond(slang_ir_node *n)
@@ -720,6 +773,10 @@ new_if(slang_ir_node *cond, slang_ir_node *ifPart, slang_ir_node *elsePart)
 }
 
 
+static slang_ir_node *
+uniform_aggregate_value(slang_assemble_ctx *, const slang_type_specifier *,
+                        GLuint, const char *);
+
 /**
  * New IR_VAR node - a reference to a previously declared variable.
  */
@@ -735,10 +792,15 @@ new_var(slang_assemble_ctx *A, slang_operation *oper, slang_atom name)
 
     n = new_node0(IR_VAR);
     if (n) {
-	_slang_attach_storage(n, var);
-	if (var->type.qualifier == SLANG_QUAL_UNIFORM &&
-	    var->type.specifier.type == SLANG_SPEC_STRUCT)
-	    n->UniformName = (const char *) var->a_name;
+        if (!_slang_attach_storage(n, var)) {
+            slang_info_log_memory(A->log);
+            return NULL;
+        }
+        if (var->type.qualifier == SLANG_QUAL_UNIFORM &&
+            uniform_element_type(&var->type.specifier)->type == SLANG_SPEC_STRUCT &&
+            n->Store->File == PROGRAM_UNIFORM)
+            return uniform_aggregate_value(A, &var->type.specifier,
+                                            var->array_len, (char *) var->a_name);
     }
     return n;
 }
@@ -802,11 +864,58 @@ slang_resolve_variable(slang_operation *oper)
 /**
  * Replace particular variables (SLANG_OPER_IDENTIFIER) with new expressions.
  */
+static void *
+inline_array(slang_assemble_ctx *A, GLuint count, size_t size)
+{
+    void *array = count <= UINT_MAX / size &&
+                  _slang_allocation_allowed(SLANG_ALLOC_INLINE)
+        ? _slang_alloc((GLuint) (count * size)) : NULL;
+    if (!array) slang_info_log_memory(A->log);
+    return array;
+}
+static slang_operation *
+inline_operation_new(slang_assemble_ctx *A, GLuint count)
+{
+    slang_operation *op = _slang_allocation_allowed(SLANG_ALLOC_INLINE)
+        ? slang_operation_new(count) : NULL;
+    if (!op) slang_info_log_memory(A->log);
+    return op;
+}
+static GLboolean
+inline_operation_copy(slang_assemble_ctx *A, slang_operation *dst,
+                      const slang_operation *src)
+{
+    if (A->log->error_flag || !_slang_allocation_allowed(SLANG_ALLOC_INLINE) ||
+        !slang_operation_copy(dst, src)) {
+        slang_info_log_memory(A->log);
+        return GL_FALSE;
+    }
+    return GL_TRUE;
+}
+static slang_operation *
+inline_operation_insert(slang_assemble_ctx *A, GLuint *count,
+                        slang_operation **ops, GLuint pos)
+{
+    slang_operation *op = _slang_allocation_allowed(SLANG_ALLOC_INLINE)
+        ? slang_operation_insert(count, ops, pos) : NULL;
+    if (!op) slang_info_log_memory(A->log);
+    return op;
+}
+static slang_variable *
+inline_variable_grow(slang_assemble_ctx *A, slang_variable_scope *scope)
+{
+    slang_variable *v = _slang_allocation_allowed(SLANG_ALLOC_INLINE)
+        ? slang_variable_scope_grow(scope) : NULL;
+    if (!v) slang_info_log_memory(A->log);
+    return v;
+}
+
 static void
 slang_substitute(slang_assemble_ctx *A, slang_operation *oper,
 		 GLuint substCount, slang_variable **substOld,
 		 slang_operation **substNew, GLboolean isLHS)
 {
+    if (A->log->error_flag) return;
     switch (oper->type) {
 	case SLANG_OPER_VARIABLE_DECL: {
 	    slang_variable *v = _slang_locate_variable(oper->locals,
@@ -815,8 +924,9 @@ slang_substitute(slang_assemble_ctx *A, slang_operation *oper,
 	    if (v->initializer && oper->num_children == 0) {
 		/* set child of oper to copy of initializer */
 		oper->num_children = 1;
-		oper->children = slang_operation_new(1);
-		slang_operation_copy(&oper->children[0], v->initializer);
+		oper->children = inline_operation_new(A, 1);
+		if (!oper->children) return;
+		if (!inline_operation_copy(A, &oper->children[0], v->initializer)) return;
 	    }
 	    if (oper->num_children == 1) {
 		/* the initializer */
@@ -854,7 +964,7 @@ slang_substitute(slang_assemble_ctx *A, slang_operation *oper,
 				   (void*) oper);
 			}
 #endif
-			slang_operation_copy(oper, substNew[i]);
+			if (!inline_operation_copy(A, oper, substNew[i])) return;
 			break;
 		    }
 		}
@@ -881,24 +991,27 @@ slang_substitute(slang_assemble_ctx *A, slang_operation *oper,
 		    return;
 		}
 
-		blockOper = slang_operation_new(1);
+		blockOper = inline_operation_new(A, 1);
+		if (!blockOper) return;
 		blockOper->type = SLANG_OPER_BLOCK_NO_NEW_SCOPE;
 		blockOper->num_children = 2;
 		blockOper->locals->outer_scope = oper->locals->outer_scope;
-		blockOper->children = slang_operation_new(2);
+		blockOper->children = inline_operation_new(A, 2);
+		if (!blockOper->children) return;
 		assignOper = blockOper->children + 0;
 		returnOper = blockOper->children + 1;
 
 		assignOper->type = SLANG_OPER_ASSIGN;
 		assignOper->num_children = 2;
 		assignOper->locals->outer_scope = blockOper->locals;
-		assignOper->children = slang_operation_new(2);
+		assignOper->children = inline_operation_new(A, 2);
+		if (!assignOper->children) return;
 		assignOper->children[0].type = SLANG_OPER_IDENTIFIER;
 		assignOper->children[0].a_id = slang_atom_pool_atom(A->atoms, "__retVal");
 		assignOper->children[0].locals->outer_scope = assignOper->locals;
 
-		slang_operation_copy(&assignOper->children[1],
-				     &oper->children[0]);
+		if (!inline_operation_copy(A, &assignOper->children[1],
+				     &oper->children[0])) return;
 
 		returnOper->type = SLANG_OPER_RETURN; /* return w/ no value */
 		assert(returnOper->num_children == 0);
@@ -908,7 +1021,7 @@ slang_substitute(slang_assemble_ctx *A, slang_operation *oper,
 				 substCount, substOld, substNew, GL_FALSE);
 
 		/* install new code */
-		slang_operation_copy(oper, blockOper);
+		if (!inline_operation_copy(A, oper, blockOper)) return;
 		slang_operation_destruct(blockOper);
 	    } else {
 		/* check if return value was expected */
@@ -963,7 +1076,7 @@ slang_inline_asm_function(slang_assemble_ctx *A,
 {
     const GLuint numArgs = oper->num_children;
     GLuint i;
-    slang_operation *inlined;
+    slang_operation *inlined = NULL;
     const GLboolean haveRetValue = _slang_function_has_return_value(fun);
     slang_variable **substOld;
     slang_operation **substNew;
@@ -981,17 +1094,19 @@ slang_inline_asm_function(slang_assemble_ctx *A,
      * We'll substitute formal params with actual args in the asm call.
      */
     substOld = (slang_variable **)
-	       _slang_alloc(numArgs * sizeof(slang_variable *));
+	       inline_array(A, numArgs, sizeof(slang_variable *));
     substNew = (slang_operation **)
-	       _slang_alloc(numArgs * sizeof(slang_operation *));
+	       inline_array(A, numArgs, sizeof(slang_operation *));
+    if (!substOld || !substNew) goto inline_failed;
     for (i = 0; i < numArgs; i++) {
 	substOld[i] = fun->parameters->variables[i];
 	substNew[i] = oper->children + i;
     }
 
     /* make a copy of the code to inline */
-    inlined = slang_operation_new(1);
-    slang_operation_copy(inlined, &fun->body->children[0]);
+    inlined = inline_operation_new(A, 1);
+    if (!inlined) goto inline_failed;
+    if (!inline_operation_copy(A, inlined, &fun->body->children[0])) goto inline_failed;
     if (haveRetValue) {
 	/* get rid of the __retVal child */
 	for (i = 0; i < numArgs; i++) {
@@ -1003,10 +1118,15 @@ slang_inline_asm_function(slang_assemble_ctx *A,
     /* now do formal->actual substitutions */
     slang_substitute(A, inlined, numArgs, substOld, substNew, GL_FALSE);
 
+    if (A->log->error_flag) goto inline_failed;
     _slang_free(substOld);
     _slang_free(substNew);
 
     return inlined;
+ inline_failed:
+    _slang_free(substOld); _slang_free(substNew);
+    if (inlined) slang_operation_delete(inlined);
+    return NULL;
 }
 
 
@@ -1028,7 +1148,7 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
     const GLuint numArgs = oper->num_children;
     const GLuint totalArgs = numArgs + haveRetValue;
     slang_operation *args = oper->children;
-    slang_operation *inlined, *top;
+    slang_operation *inlined, *top = NULL;
     slang_variable **substOld;
     slang_operation **substNew;
     GLuint substCount, numCopyIn, i;
@@ -1043,11 +1163,13 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 
     /* allocate temporary arrays */
     paramMode = (ParamMode *)
-		_slang_alloc(totalArgs * sizeof(ParamMode));
+		inline_array(A, totalArgs, sizeof(ParamMode));
     substOld = (slang_variable **)
-	       _slang_alloc(totalArgs * sizeof(slang_variable *));
+	       inline_array(A, totalArgs, sizeof(slang_variable *));
     substNew = (slang_operation **)
-	       _slang_alloc(totalArgs * sizeof(slang_operation *));
+	       inline_array(A, totalArgs, sizeof(slang_operation *));
+
+    if (!paramMode || !substOld || !substNew) goto inline_failed;
 
 #if 0
     printf("Inline call to %s  (total vars=%d  nparams=%d)\n",
@@ -1065,14 +1187,17 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 	slang_operation *declOper = NULL;
 	slang_variable *resultVar;
 
-	commaSeq = slang_operation_new(1);
+	commaSeq = inline_operation_new(A, 1);
+	if (!commaSeq) goto inline_failed;
 	commaSeq->type = SLANG_OPER_SEQUENCE;
 	assert(commaSeq->locals);
 	commaSeq->locals->outer_scope = oper->locals->outer_scope;
 	commaSeq->num_children = 3;
-	commaSeq->children = slang_operation_new(3);
+	commaSeq->children = inline_operation_new(A, 3);
+	if (!commaSeq->children) goto inline_failed;
 	/* allocate the return var */
-	resultVar = slang_variable_scope_grow(commaSeq->locals);
+	resultVar = inline_variable_grow(A, commaSeq->locals);
+	if (!resultVar) goto inline_failed;
 	/*
 	printf("Alloc __resultTmp in scope %p for retval of calling %s\n",
 	       (void*)commaSeq->locals, (char *) fun->header.a_name);
@@ -1100,7 +1225,8 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 
 	top = commaSeq;
     } else {
-	top = inlined = slang_operation_new(1);
+	top = inlined = inline_operation_new(A, 1);
+	if (!inlined) goto inline_failed;
 	/* XXXX this may be inappropriate!!!! */
 	inlined->locals->outer_scope = oper->locals->outer_scope;
     }
@@ -1162,7 +1288,7 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
     }
 
     /* actual code inlining: */
-    slang_operation_copy(inlined, fun->body);
+    if (!inline_operation_copy(A, inlined, fun->body)) goto inline_failed;
 
     /*** XXX review this */
     assert(inlined->type == SLANG_OPER_BLOCK_NO_NEW_SCOPE);
@@ -1185,6 +1311,8 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
     printf("=============================================================\n");
 #endif
 
+    if (A->log->error_flag) goto inline_failed;
+
     /* New prolog statements: (inserted before the inlined code)
      * Copy the 'in' arguments.
      */
@@ -1193,9 +1321,10 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 	if (paramMode[i] == COPY_IN) {
 	    slang_variable *p = fun->parameters->variables[i];
 	    /* declare parameter 'p' */
-	    slang_operation *decl = slang_operation_insert(&inlined->num_children,
+	    slang_operation *decl = inline_operation_insert(A, &inlined->num_children,
 				    &inlined->children,
 				    numCopyIn);
+	    if (!decl) goto inline_failed;
 	    /*
 	    printf("COPY_IN %s from expr\n", (char*)p->a_name);
 	    */
@@ -1204,10 +1333,11 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 	    decl->locals->outer_scope = inlined->locals;
 	    decl->a_id = p->a_name;
 	    decl->num_children = 1;
-	    decl->children = slang_operation_new(1);
+	    decl->children = inline_operation_new(A, 1);
+	    if (!decl->children) goto inline_failed;
 
 	    /* child[0] is the var's initializer */
-	    slang_operation_copy(&decl->children[0], args + i);
+	    if (!inline_operation_copy(A, &decl->children[0], args + i)) goto inline_failed;
 
 	    numCopyIn++;
 	}
@@ -1218,9 +1348,10 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
      * 2. Copy the 'out' parameter vars
      */
     {
-	slang_operation *lab = slang_operation_insert(&inlined->num_children,
+	slang_operation *lab = inline_operation_insert(A, &inlined->num_children,
 			       &inlined->children,
 			       inlined->num_children);
+	if (!lab) goto inline_failed;
 	lab->type = SLANG_OPER_LABEL;
 	lab->label = A->curFuncEndLabel;
     }
@@ -1230,13 +1361,15 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
 	    const slang_variable *p = fun->parameters->variables[i];
 	    /* actualCallVar = outParam */
 	    /*if (i > 0 || !haveRetValue)*/
-	    slang_operation *ass = slang_operation_insert(&inlined->num_children,
+	    slang_operation *ass = inline_operation_insert(A, &inlined->num_children,
 				   &inlined->children,
 				   inlined->num_children);
+	    if (!ass) goto inline_failed;
 	    ass->type = SLANG_OPER_ASSIGN;
 	    ass->num_children = 2;
 	    ass->locals->outer_scope = inlined->locals;
-	    ass->children = slang_operation_new(2);
+	    ass->children = inline_operation_new(A, 2);
+	    if (!ass->children) goto inline_failed;
 	    ass->children[0] = args[i]; /*XXX copy */
 	    ass->children[1].type = SLANG_OPER_IDENTIFIER;
 	    ass->children[1].a_id = p->a_name;
@@ -1258,7 +1391,16 @@ slang_inline_function_call(slang_assemble_ctx * A, slang_function *fun,
     /* pop */
     A->CurFunction = prevFunction;
 
+    if (A->log->error_flag) {
+        if (top) slang_operation_delete(top);
+        return NULL;
+    }
     return top;
+ inline_failed:
+    A->CurFunction = prevFunction;
+    _slang_free(paramMode); _slang_free(substOld); _slang_free(substNew);
+    if (top) slang_operation_delete(top);
+    return NULL;
 }
 
 
@@ -1274,7 +1416,11 @@ _slang_gen_function_call(slang_assemble_ctx *A, slang_function *fun,
     prevFuncEndLabel = A->curFuncEndLabel;
     sprintf(name, "__endOfFunc_%s_", (char *) fun->header.a_name);
     A->curFuncEndLabel = _slang_label_new(name);
-    assert(A->curFuncEndLabel);
+    if (!A->curFuncEndLabel) {
+        A->curFuncEndLabel = prevFuncEndLabel;
+        slang_info_log_memory(A->log);
+        return NULL;
+    }
 
     if (slang_is_asm_function(fun) && !dest) {
 	/* assemble assembly function - tree style */
@@ -1305,11 +1451,19 @@ _slang_gen_function_call(slang_assemble_ctx *A, slang_function *fun,
 	    callOper->type = SLANG_OPER_INLINED_CALL;
 	    callOper->fun = fun;
 	    callOper->label = _slang_label_new_unique((char*) fun->header.a_name);
+            if (!callOper->label) {
+                slang_info_log_memory(A->log);
+                slang_operation_delete(inlined);
+                A->curFuncEndLabel = prevFuncEndLabel;
+                return NULL;
+            }
 	}
     }
 
-    if (!inlined)
+    if (!inlined) {
+        A->curFuncEndLabel = prevFuncEndLabel;
 	return NULL;
+    }
 
     /* Replace the function call with the inlined block */
     slang_operation_destruct(oper);
@@ -1428,6 +1582,7 @@ _slang_gen_asm(slang_assemble_ctx *A, slang_operation *oper,
     }
 
     n = new_node3(info->Opcode, kids[0], kids[1], kids[2]);
+    if (!n) return NULL;
 
     if (firstOperand) {
 	/* Setup n->Store to be a particular location.  Otherwise, storage
@@ -1445,6 +1600,7 @@ _slang_gen_asm(slang_assemble_ctx *A, slang_operation *oper,
 	}
 
 	n0 = _slang_gen_operation(A, dest_oper);
+        if (!n0 || !n0->Store) return NULL;
 	assert(n0->Var);
 	assert(n0->Store);
 	assert(!n->Store);
@@ -1585,6 +1741,7 @@ _slang_gen_while(slang_assemble_ctx * A, const slang_operation *oper)
     }
 
     loop = new_loop(NULL);
+    if (!loop) { slang_info_log_memory(A->log); return NULL; }
 
     /* save old, push new loop */
     prevLoop = A->CurLoop;
@@ -1639,6 +1796,7 @@ _slang_gen_do(slang_assemble_ctx * A, const slang_operation *oper)
     }
 
     loop = new_loop(NULL);
+    if (!loop) { slang_info_log_memory(A->log); return NULL; }
 
     /* save old, push new loop */
     prevLoop = A->CurLoop;
@@ -1685,6 +1843,7 @@ _slang_gen_for(slang_assemble_ctx * A, const slang_operation *oper)
 
     init = _slang_gen_operation(A, &oper->children[0]);
     loop = new_loop(NULL);
+    if (!loop) { slang_info_log_memory(A->log); return NULL; }
 
     /* save old, push new loop */
     prevLoop = A->CurLoop;
@@ -1780,24 +1939,14 @@ _slang_gen_if(slang_assemble_ctx * A, const slang_operation *oper)
     cond = _slang_gen_operation(A, &oper->children[0]);
     cond = new_cond(cond);
 
-    if (is_operation_type(&oper->children[1], SLANG_OPER_BREAK)) {
+    if (is_operation_type(&oper->children[1], SLANG_OPER_BREAK)
+	&& !haveElseClause) {
 	/* Special case: generate a conditional break */
 	ifBody = new_break_if_true(A->CurLoop, cond);
-	if (haveElseClause) {
-	    elseBody = _slang_gen_operation(A, &oper->children[2]);
-	    return new_seq(ifBody, elseBody);
-	}
-	return ifBody;
-    } else if (is_operation_type(&oper->children[1], SLANG_OPER_CONTINUE)) {
-	/* Special case: generate a conditional break */
-	ifBody = new_cont_if_true(A->CurLoop, cond);
-	if (haveElseClause) {
-	    elseBody = _slang_gen_operation(A, &oper->children[2]);
-	    return new_seq(ifBody, elseBody);
-	}
 	return ifBody;
     } else {
-	/* general case */
+	/* Keep conditional continues in IR_IF so emit_cont_break() emits
+	 * the enclosing loop tail before jumping to the next iteration. */
 	ifBody = _slang_gen_operation(A, &oper->children[1]);
 	if (haveElseClause)
 	    elseBody = _slang_gen_operation(A, &oper->children[2]);
@@ -1878,6 +2027,133 @@ _slang_gen_temporary(GLint size)
 }
 
 
+/* Assemble an aggregate from its separately linked leaves. This preserves
+ * ordinary struct/array layout for dynamic indexing and whole-value copies.
+ */
+static GLboolean
+fill_uniform_aggregate(slang_assemble_ctx *A, const slang_type_specifier *spec,
+                       GLuint arraySize, const char *name,
+                       slang_ir_storage *storage, GLint offset,
+                       slang_ir_node **tree)
+{
+    const slang_type_specifier *base = uniform_element_type(spec);
+    GLuint i;
+    if (arraySize) {
+        const GLint stride = uniform_size(base, 1);
+        if (stride < 0) return GL_FALSE;
+        for (i = 0; i < arraySize; i++) {
+            char *indexed = index_uniform_name(name, i);
+            if (!indexed || !fill_uniform_aggregate(A, base, 0, indexed, storage,
+                                                     offset + i * stride, tree))
+                return GL_FALSE;
+        }
+    } else if (base->type == SLANG_SPEC_STRUCT) {
+        for (i = 0; i < base->_struct->fields->num_variables; i++) {
+            const slang_variable *field = base->_struct->fields->variables[i];
+            const GLint fieldOffset = _slang_field_offset(base, field->a_name);
+            char *qualified = qualify_uniform_name(name, (char *) field->a_name);
+            if (!qualified || fieldOffset < 0 ||
+                !fill_uniform_aggregate(A, &field->type.specifier, field->array_len,
+                                         qualified, storage, offset + fieldOffset, tree))
+                return GL_FALSE;
+        }
+    } else {
+        slang_ir_node *reference = new_node0(IR_VAR);
+        slang_ir_node *destination, *source, *move;
+        const GLint size = uniform_size(base, 0);
+        if (sampler_to_texture_index(base->type) >= 0) {
+            slang_info_log_error(A->log, "Cannot copy a uniform aggregate containing a sampler");
+            return GL_FALSE;
+        }
+        if (!reference || size < 0) return GL_FALSE;
+        reference->Store = storage;
+        destination = new_node1(IR_FIELD, reference);
+        source = new_node0(IR_VAR);
+        if (!destination || !source) return GL_FALSE;
+        destination->FieldOffset = offset;
+        destination->Store = _slang_new_ir_storage(PROGRAM_TEMPORARY, -1, size);
+        source->Store = uniform_leaf_storage(A, base, 0, name);
+        if (!destination->Store || !source->Store) return GL_FALSE;
+        move = new_node2(IR_MOVE, destination, source);
+        if (!move) return GL_FALSE;
+        if (size == 1) move->Writemask = WRITEMASK_X << (offset % 4);
+        *tree = new_seq(*tree, move);
+        if (!*tree) return GL_FALSE;
+    }
+    return GL_TRUE;
+}
+
+static slang_ir_node *
+uniform_aggregate_value(slang_assemble_ctx *A, const slang_type_specifier *spec,
+                        GLuint arraySize, const char *name)
+{
+    const GLint size = uniform_size(spec, arraySize);
+    slang_ir_node *declaration, *tree, *value;
+    if (size < 0) return NULL;
+    declaration = _slang_gen_temporary(size);
+    if (!declaration) return NULL;
+    tree = declaration;
+    if (!fill_uniform_aggregate(A, spec, arraySize, name, declaration->Store, 0, &tree))
+        return NULL;
+    value = new_node0(IR_VAR);
+    if (!value) return NULL;
+    value->Store = declaration->Store;
+    tree = new_seq(tree, value);
+    if (tree) tree->Store = declaration->Store;
+    return tree;
+}
+
+/* Resolve constant structure-member paths without constructing the aggregate.
+ * Matrix columns and vector components are deliberately left to normal IR.
+ */
+static char *
+uniform_access_name(slang_assemble_ctx *A, slang_operation *oper)
+{
+    slang_typeinfo type;
+    char *base;
+    if (oper->type == SLANG_OPER_IDENTIFIER) {
+        slang_variable *var = _slang_locate_variable(oper->locals, oper->a_id, GL_TRUE);
+        slang_ir_storage *storage;
+        if (!var || var->type.qualifier != SLANG_QUAL_UNIFORM) return NULL;
+        storage = (slang_ir_storage *) var->aux;
+        if (!storage || storage->File != PROGRAM_UNIFORM ||
+            uniform_element_type(&var->type.specifier)->type != SLANG_SPEC_STRUCT)
+            return NULL;
+        return (char *) var->a_name;
+    }
+    if (oper->type != SLANG_OPER_FIELD && oper->type != SLANG_OPER_SUBSCRIPT)
+        return NULL;
+    base = uniform_access_name(A, &oper->children[0]);
+    if (!base) return NULL;
+    slang_typeinfo_construct(&type);
+    if (!_slang_typeof_operation(A, &oper->children[0], &type)) return NULL;
+    if (oper->type == SLANG_OPER_FIELD && type.spec.type == SLANG_SPEC_STRUCT)
+        return qualify_uniform_name(base, (char *) oper->a_id);
+    if (oper->type == SLANG_OPER_SUBSCRIPT && type.spec.type == SLANG_SPEC_ARRAY &&
+        oper->children[1].type == SLANG_OPER_LITERAL_INT &&
+        oper->children[1].literal[0] >= 0 &&
+        oper->children[1].literal[0] < type.array_len)
+        return index_uniform_name(base, (GLuint) oper->children[1].literal[0]);
+    return NULL;
+}
+
+static slang_ir_node *
+direct_uniform_access(slang_assemble_ctx *A, slang_operation *oper)
+{
+    slang_typeinfo type;
+    char *name = uniform_access_name(A, oper);
+    slang_ir_node *node;
+    if (!name) return NULL;
+    slang_typeinfo_construct(&type);
+    if (!_slang_typeof_operation(A, oper, &type)) return NULL;
+    if (uniform_element_type(&type.spec)->type == SLANG_SPEC_STRUCT) return NULL;
+    node = new_node0(IR_VAR);
+    if (!node) return NULL;
+    node->Store = uniform_leaf_storage(A, &type.spec, type.array_len, name);
+    return node->Store ? node : NULL;
+}
+
+
 /**
  * Generate IR node for allocating/declaring a variable.
  */
@@ -1888,7 +2164,10 @@ _slang_gen_var_decl(slang_assemble_ctx *A, slang_variable *var)
     assert(!is_sampler_type(&var->type));
     n = new_node0(IR_VAR_DECL);
     if (n) {
-	_slang_attach_storage(n, var);
+        if (!_slang_attach_storage(n, var)) {
+            slang_info_log_memory(A->log);
+            return NULL;
+        }
 
 	assert(var->aux);
 	assert(n->Store == var->aux);
@@ -1928,6 +2207,7 @@ _slang_gen_select(slang_assemble_ctx *A, slang_operation *oper)
 
     /* temporary var */
     tmpDecl = _slang_gen_temporary(size);
+    if (!tmpDecl) return NULL;
 
     /* the condition (child 0) */
     cond = _slang_gen_operation(A, &oper->children[0]);
@@ -1935,12 +2215,14 @@ _slang_gen_select(slang_assemble_ctx *A, slang_operation *oper)
 
     /* if-true body (child 1) */
     tmpVar = new_node0(IR_VAR);
+    if (!tmpVar) return NULL;
     tmpVar->Store = tmpDecl->Store;
     trueExpr = _slang_gen_operation(A, &oper->children[1]);
     trueNode = new_node2(IR_MOVE, tmpVar, trueExpr);
 
     /* if-false body (child 2) */
     tmpVar = new_node0(IR_VAR);
+    if (!tmpVar) return NULL;
     tmpVar->Store = tmpDecl->Store;
     falseExpr = _slang_gen_operation(A, &oper->children[2]);
     falseNode = new_node2(IR_MOVE, tmpVar, falseExpr);
@@ -1949,6 +2231,7 @@ _slang_gen_select(slang_assemble_ctx *A, slang_operation *oper)
 
     /* tmp var value */
     tmpVar = new_node0(IR_VAR);
+    if (!tmpVar) return NULL;
     tmpVar->Store = tmpDecl->Store;
 
     tree = new_seq(ifNode, tmpVar);
@@ -1970,12 +2253,18 @@ _slang_gen_logical_and(slang_assemble_ctx *A, slang_operation *oper)
     slang_ir_node *n;
 
     select = slang_operation_new(1);
+    if (!select) { slang_info_log_memory(A->log); return NULL; }
     select->type = SLANG_OPER_SELECT;
     select->num_children = 3;
     select->children = slang_operation_new(3);
+    if (!select->children) { slang_info_log_memory(A->log); return NULL; }
 
-    slang_operation_copy(&select->children[0], &oper->children[0]);
-    slang_operation_copy(&select->children[1], &oper->children[1]);
+    if (!slang_operation_copy(&select->children[0], &oper->children[0])) {
+        slang_info_log_memory(A->log); return NULL;
+    }
+    if (!slang_operation_copy(&select->children[1], &oper->children[1])) {
+        slang_info_log_memory(A->log); return NULL;
+    }
     select->children[2].type = SLANG_OPER_LITERAL_BOOL;
     ASSIGN_4V(select->children[2].literal, 0, 0, 0, 0); /* false */
     select->children[2].literal_size = 1;
@@ -1996,15 +2285,21 @@ _slang_gen_logical_or(slang_assemble_ctx *A, slang_operation *oper)
     slang_ir_node *n;
 
     select = slang_operation_new(1);
+    if (!select) { slang_info_log_memory(A->log); return NULL; }
     select->type = SLANG_OPER_SELECT;
     select->num_children = 3;
     select->children = slang_operation_new(3);
+    if (!select->children) { slang_info_log_memory(A->log); return NULL; }
 
-    slang_operation_copy(&select->children[0], &oper->children[0]);
+    if (!slang_operation_copy(&select->children[0], &oper->children[0])) {
+        slang_info_log_memory(A->log); return NULL;
+    }
     select->children[1].type = SLANG_OPER_LITERAL_BOOL;
     ASSIGN_4V(select->children[1].literal, 1, 1, 1, 1); /* true */
     select->children[1].literal_size = 1;
-    slang_operation_copy(&select->children[2], &oper->children[1]);
+    if (!slang_operation_copy(&select->children[2], &oper->children[1])) {
+        slang_info_log_memory(A->log); return NULL;
+    }
 
     n = _slang_gen_select(A, select);
     return n;
@@ -2061,16 +2356,20 @@ _slang_gen_return(slang_assemble_ctx * A, slang_operation *oper)
 #endif
 
 	assign = slang_operation_new(1);
+        if (!assign) { slang_info_log_memory(A->log); return NULL; }
 	assign->type = SLANG_OPER_ASSIGN;
 	assign->num_children = 2;
 	assign->children = slang_operation_new(2);
+        if (!assign->children) { slang_info_log_memory(A->log); return NULL; }
 	/* lhs (__retVal) */
 	assign->children[0].type = SLANG_OPER_IDENTIFIER;
 	assign->children[0].a_id = a_retVal;
 	assign->children[0].locals->outer_scope = assign->locals;
 	/* rhs (expr) */
 	/* XXX we might be able to avoid this copy someday */
-	slang_operation_copy(&assign->children[1], &oper->children[0]);
+        if (!slang_operation_copy(&assign->children[1], &oper->children[0])) {
+            slang_info_log_memory(A->log); return NULL;
+        }
 
 	/* assemble the new code */
 	n = new_seq(_slang_gen_operation(A, assign),
@@ -2273,14 +2572,131 @@ static slang_ir_node *
 _slang_gen_swizzle(slang_ir_node *child, GLuint swizzle)
 {
     slang_ir_node *n = new_node1(IR_SWIZZLE, child);
-    assert(child);
+    if (!child) return NULL;
     if (n) {
 	n->Store = _slang_new_ir_storage(PROGRAM_UNDEFINED, -1, -1);
+        if (!n->Store) return NULL;
 	n->Store->Swizzle = swizzle;
     }
     return n;
 }
 
+
+/* The program machine has relative source registers but no relative
+ * destinations. Lower dynamic varying writes to bounded conditional stores,
+ * evaluating the index and right-hand side once in a temporary scope. */
+static slang_operation *
+dynamic_varying_subscript(slang_assemble_ctx *A, slang_operation *lhs,
+                          GLuint *depth)
+{
+    slang_operation *op = lhs, *found = NULL;
+    slang_variable *var;
+    GLuint level = 0;
+    if (!A->program || A->program->Target != GL_VERTEX_PROGRAM_ARB) return NULL;
+    while (op->type == SLANG_OPER_SUBSCRIPT || op->type == SLANG_OPER_FIELD) {
+        if (op->type == SLANG_OPER_SUBSCRIPT &&
+            op->children[1].type != SLANG_OPER_LITERAL_INT &&
+            op->children[1].type != SLANG_OPER_LITERAL_FLOAT) {
+            found = op;
+            *depth = level;
+        }
+        op = &op->children[0];
+        level++;
+    }
+    if (op->type != SLANG_OPER_IDENTIFIER) return NULL;
+    var = _slang_locate_variable(op->locals, op->a_id, GL_TRUE);
+    return var && var->type.qualifier == SLANG_QUAL_VARYING ? found : NULL;
+}
+
+static GLboolean
+assignment_ast(slang_assemble_ctx *A, slang_operation *op,
+                slang_operation_type type, GLuint count,
+                slang_variable_scope *scope)
+{
+    op->type = type;
+    op->locals->outer_scope = scope;
+    op->num_children = count;
+    op->children = count ? inline_operation_new(A, count) : NULL;
+    return !count || op->children != NULL;
+}
+
+static slang_ir_node *
+lower_varying_assignment(slang_assemble_ctx *A, slang_operation *oper,
+                         slang_operation *subscript, GLuint depth)
+{
+    slang_typeinfo parentType, valueType;
+    slang_operation *block = NULL;
+    slang_variable *indexVar, *valueVar;
+    GLuint count, i;
+    slang_typeinfo_construct(&parentType);
+    slang_typeinfo_construct(&valueType);
+    if (!_slang_typeof_operation(A, &subscript->children[0], &parentType) ||
+        !_slang_typeof_operation(A, &oper->children[0], &valueType))
+        goto failed;
+    count = (_slang_type_is_matrix(parentType.spec.type) ||
+             _slang_type_is_vector(parentType.spec.type))
+        ? _slang_type_dim(parentType.spec.type) : parentType.array_len;
+    if (!count || count >= UINT_MAX / sizeof(slang_operation) - 2) goto failed;
+    block = inline_operation_new(A, 1);
+    if (!block || !assignment_ast(A, block, SLANG_OPER_BLOCK_NEW_SCOPE,
+                                   count + 2, oper->locals)) goto failed;
+    indexVar = inline_variable_grow(A, block->locals);
+    valueVar = inline_variable_grow(A, block->locals);
+    if (!indexVar || !valueVar) goto failed;
+    indexVar->a_name = slang_atom_pool_atom(A->atoms, "__varying_index");
+    valueVar->a_name = slang_atom_pool_atom(A->atoms, "__varying_value");
+    indexVar->type.specifier.type = SLANG_SPEC_INT;
+    if (!indexVar->a_name || !valueVar->a_name ||
+        !slang_type_specifier_copy(&valueVar->type.specifier, &valueType.spec))
+        goto failed;
+    for (i = 0; i < 2; i++) {
+        slang_operation *decl = block->children + i;
+        if (!assignment_ast(A, decl, SLANG_OPER_VARIABLE_DECL, 1, block->locals))
+            goto failed;
+        decl->a_id = i ? valueVar->a_name : indexVar->a_name;
+        if (!inline_operation_copy(A, decl->children,
+            i ? &oper->children[1] : &subscript->children[1])) goto failed;
+    }
+    for (i = 0; i < count; i++) {
+        slang_operation *branch = block->children + i + 2;
+        slang_operation *test, *assign, *target;
+        GLuint step;
+        if (!assignment_ast(A, branch, SLANG_OPER_IF, 3, block->locals)) goto failed;
+        test = branch->children;
+        assign = branch->children + 1;
+        if (!assignment_ast(A, test, SLANG_OPER_EQUAL, 2, block->locals) ||
+            !assignment_ast(A, assign, SLANG_OPER_ASSIGN, 2, block->locals))
+            goto failed;
+        test->children[0].type = SLANG_OPER_IDENTIFIER;
+        test->children[0].a_id = indexVar->a_name;
+        test->children[0].locals->outer_scope = block->locals;
+        test->children[1].type = SLANG_OPER_LITERAL_INT;
+        test->children[1].literal[0] = (GLfloat) i;
+        branch->children[2].type = SLANG_OPER_VOID;
+        if (!inline_operation_copy(A, assign->children, &oper->children[0]))
+            goto failed;
+        target = assign->children;
+        for (step = 0; step < depth; step++) target = target->children;
+        target = target->children + 1;
+        slang_operation_destruct(target);
+        if (!slang_operation_construct(target)) goto failed;
+        target->type = SLANG_OPER_LITERAL_INT;
+        target->literal[0] = (GLfloat) i;
+        assign->children[1].type = SLANG_OPER_IDENTIFIER;
+        assign->children[1].a_id = valueVar->a_name;
+        assign->children[1].locals->outer_scope = block->locals;
+    }
+    slang_typeinfo_destruct(&parentType);
+    slang_typeinfo_destruct(&valueType);
+    /* Generated IR retains the scope's variables until the arena is freed. */
+    return _slang_gen_operation(A, block);
+ failed:
+    slang_typeinfo_destruct(&parentType);
+    slang_typeinfo_destruct(&valueType);
+    slang_info_log_memory(A->log);
+    if (block) slang_operation_delete(block);
+    return NULL;
+}
 
 /**
  * Generate IR tree for an assignment (=).
@@ -2288,6 +2704,9 @@ _slang_gen_swizzle(slang_ir_node *child, GLuint swizzle)
 static slang_ir_node *
 _slang_gen_assignment(slang_assemble_ctx * A, slang_operation *oper)
 {
+    GLuint depth = 0;
+    slang_operation *dynamic = dynamic_varying_subscript(A, &oper->children[0], &depth);
+    if (dynamic) return lower_varying_assignment(A, oper, dynamic, depth);
     if (oper->children[0].type == SLANG_OPER_IDENTIFIER) {
 	/* Check that var is writeable */
 	slang_variable *var
@@ -2352,6 +2771,7 @@ _slang_gen_assignment(slang_assemble_ctx * A, slang_operation *oper)
 		rhs = _slang_gen_swizzle(rhs, newSwizzle);
 	    }
 	    n = new_node2(IR_MOVE, lhs, rhs);
+            if (!n) return NULL;
 	    n->Writemask = writemask;
 	    return n;
 	} else {
@@ -2368,10 +2788,12 @@ static slang_ir_node *
 _slang_gen_field(slang_assemble_ctx * A, slang_operation *oper)
 {
     slang_typeinfo ti;
+    slang_ir_node *direct = direct_uniform_access(A, oper);
+    if (direct) return direct;
 
     /* type of struct */
     slang_typeinfo_construct(&ti);
-    _slang_typeof_operation(A, &oper->children[0], &ti);
+    if (!_slang_typeof_operation(A, &oper->children[0], &ti)) return NULL;
 
     if (_slang_type_is_vector(ti.spec.type)) {
 	/* the field should be a swizzle */
@@ -2419,9 +2841,9 @@ _slang_gen_field(slang_assemble_ctx * A, slang_operation *oper)
 	GLint fieldSize, fieldOffset = -1;
 	/* type of field */
 	slang_typeinfo_construct(&field_ti);
-	_slang_typeof_operation(A, oper, &field_ti);
+        if (!_slang_typeof_operation(A, oper, &field_ti)) return NULL;
 
-	fieldSize = _slang_sizeof_type_specifier(&field_ti.spec);
+	fieldSize = uniform_size(&field_ti.spec, field_ti.array_len);
 	if (fieldSize > 0)
 	    fieldOffset = _slang_field_offset(&ti.spec, oper->a_id);
 
@@ -2445,31 +2867,10 @@ _slang_gen_field(slang_assemble_ctx * A, slang_operation *oper)
 	    n->Field = (char *) oper->a_id;
 	    n->FieldOffset = fieldOffset;
 	    assert(n->FieldOffset >= 0);
-	    if (base->UniformName) {
-		char *name = qualify_uniform_name(base->UniformName,
-					  (const char *) oper->a_id);
-		if (!name)
-		    return NULL;
-		n->UniformName = name;
-		if (field_ti.spec.type == SLANG_SPEC_STRUCT) {
-		    n->Store = _slang_new_ir_storage(PROGRAM_UNIFORM, -1,
-						     fieldSize);
-		} else {
-		    n->Store = uniform_leaf_storage(A, &field_ti, name);
-		    if (!n->Store) {
-			slang_info_log_error(A->log,
-					     "uniform structure member %s has no storage",
-					     name);
-			return NULL;
-		    }
-		}
-	    } else {
-		n->Store = _slang_new_ir_storage(base->Store->File,
-						 base->Store->Index,
-						 fieldSize);
-	    }
+	    n->Store = _slang_new_ir_storage(base->Store->File,
+                                         base->Store->Index, fieldSize);
 	}
-	return n;
+	return n && n->Store ? n : NULL;
 
 #if 0
 	_mesa_problem(NULL, "glsl structs/fields not supported yet");
@@ -2486,10 +2887,12 @@ static slang_ir_node *
 _slang_gen_subscript(slang_assemble_ctx * A, slang_operation *oper)
 {
     slang_typeinfo array_ti;
+    slang_ir_node *direct = direct_uniform_access(A, oper);
+    if (direct) return direct;
 
     /* get array's type info */
     slang_typeinfo_construct(&array_ti);
-    _slang_typeof_operation(A, &oper->children[0], &array_ti);
+    if (!_slang_typeof_operation(A, &oper->children[0], &array_ti)) return NULL;
 
     if (_slang_type_is_vector(array_ti.spec.type)) {
 	/* indexing a simple vector type: "vec4 v; v[0]=p;" */
@@ -2500,7 +2903,7 @@ _slang_gen_subscript(slang_assemble_ctx * A, slang_operation *oper)
 
 	index = (GLint) oper->children[1].literal[0];
 	if (oper->children[1].type != SLANG_OPER_LITERAL_INT ||
-	    index >= (GLint)max) {
+	    index < 0 || index >= (GLint)max) {
 	    slang_info_log_error(A->log, "Invalid array index for vector type");
 	    return NULL;
 	}
@@ -2513,6 +2916,7 @@ _slang_gen_subscript(slang_assemble_ctx * A, slang_operation *oper)
 					   SWIZZLE_NIL,
 					   SWIZZLE_NIL);
 	    n = _slang_gen_swizzle(n, swizzle);
+	    if (!n) return NULL;
 	    /*n->Store = _slang_clone_ir_storage_swz(n->Store, */
 	    n->Writemask = WRITEMASK_X << index;
 	}
@@ -2525,7 +2929,7 @@ _slang_gen_subscript(slang_assemble_ctx * A, slang_operation *oper)
 
 	/* size of array element */
 	slang_typeinfo_construct(&elem_ti);
-	_slang_typeof_operation(A, oper, &elem_ti);
+        if (!_slang_typeof_operation(A, oper, &elem_ti)) return NULL;
 	elemSize = _slang_sizeof_type_specifier(&elem_ti.spec);
 
 	if (_slang_type_is_matrix(array_ti.spec.type))
@@ -2558,9 +2962,11 @@ _slang_gen_subscript(slang_assemble_ctx * A, slang_operation *oper)
 	    }
 
 	    elem = new_node2(IR_ELEMENT, array, index);
+            if (!elem) return NULL;
 	    elem->Store = _slang_new_ir_storage(array->Store->File,
 						array->Store->Index,
 						elemSize);
+            if (!elem->Store) return NULL;
 	    /* XXX try to do some array bounds checking here */
 	    return elem;
 	} else {
@@ -2621,16 +3027,75 @@ _slang_check_matmul_optimization(slang_assemble_ctx *A, slang_operation *oper)
 
 
 /**
+ * Return the dimension for a square-matrix times matching-vector operation,
+ * or zero for every other multiplication.
+ */
+static GLint
+square_matrix_vector_dimension(slang_assemble_ctx *A, slang_operation *oper)
+{
+    slang_operation *matrixOper = &oper->children[0];
+    slang_typeinfo matrixType;
+    slang_typeinfo vectorType;
+    GLint dimension = 0;
+
+    /* Built-in gl_*Matrix state variables have special packed storage and
+     * are already handled by _slang_check_matmul_optimization(). */
+    if (matrixOper->type == SLANG_OPER_SUBSCRIPT)
+	matrixOper = &matrixOper->children[0];
+    if (matrixOper->type != SLANG_OPER_IDENTIFIER)
+	return 0;
+    if (matrixOper->a_id &&
+	strncmp((const char *) matrixOper->a_id, "gl_", 3) == 0)
+	return 0;
+
+    slang_typeinfo_construct(&matrixType);
+    slang_typeinfo_construct(&vectorType);
+    if (!_slang_typeof_operation(A, &oper->children[0], &matrixType) ||
+	!_slang_typeof_operation(A, &oper->children[1], &vectorType))
+	goto done;
+
+    switch (matrixType.spec.type) {
+	case SLANG_SPEC_MAT2:
+	    if (vectorType.spec.type == SLANG_SPEC_VEC2)
+		dimension = 2;
+	    break;
+	case SLANG_SPEC_MAT3:
+	    if (vectorType.spec.type == SLANG_SPEC_VEC3)
+		dimension = 3;
+	    break;
+	case SLANG_SPEC_MAT4:
+	    if (vectorType.spec.type == SLANG_SPEC_VEC4)
+		dimension = 4;
+	    break;
+	default:
+	    break;
+    }
+
+done:
+    slang_typeinfo_destruct(&matrixType);
+    slang_typeinfo_destruct(&vectorType);
+    return dimension;
+}
+
+
+/**
  * Generate IR tree for a slang_operation (AST node)
  */
 static slang_ir_node *
 _slang_gen_operation(slang_assemble_ctx * A, slang_operation *oper)
 {
+    GET_CURRENT_CONTEXT(ctx);
+    if (_slang_mempool_failed((slang_mempool *) ctx->Shader.MemPool))
+        slang_info_log_memory(A->log);
+    if (A->log->error_flag) return NULL;
     switch (oper->type) {
 	case SLANG_OPER_BLOCK_NEW_SCOPE: {
 	    slang_ir_node *n;
 
-	    _slang_push_var_table(A->vartable);
+            if (!_slang_push_var_table(A->vartable)) {
+                slang_info_log_memory(A->log);
+                return NULL;
+            }
 
 	    oper->type = SLANG_OPER_BLOCK_NO_NEW_SCOPE; /* temp change */
 	    n = _slang_gen_operation(A, oper);
@@ -2746,7 +3211,17 @@ _slang_gen_operation(slang_assemble_ctx * A, slang_operation *oper)
 	}
 	case SLANG_OPER_MULTIPLY: {
 	    slang_ir_node *n;
+	    GLint dimension;
 	    assert(oper->num_children == 2);
+	    dimension = square_matrix_vector_dimension(A, oper);
+	    if (dimension) {
+		n = new_node2(IR_MAT_VEC_MUL,
+			      _slang_gen_operation(A, &oper->children[0]),
+			      _slang_gen_operation(A, &oper->children[1]));
+		if (n)
+		    n->Value[0] = (GLfloat) dimension;
+		return n;
+	    }
 	    _slang_check_matmul_optimization(A, oper);
 	    n = _slang_gen_function_call_name(A, "*", oper, NULL);
 	    return n;
@@ -2891,8 +3366,6 @@ _slang_gen_operation(slang_assemble_ctx * A, slang_operation *oper)
 			  oper->type);
 	    return new_node0(IR_NOP);
     }
-
-    return NULL;
 }
 
 
@@ -2919,64 +3392,73 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
     GLboolean success = GL_TRUE;
     slang_ir_storage *store = NULL;
     const GLenum datatype = _slang_gltype_from_specifier(&var->type.specifier);
-    const GLint texIndex = sampler_to_texture_index(var->type.specifier.type);
 
-    if (texIndex != -1) {
-	/* Texture sampler:
-	 * store->File = PROGRAM_SAMPLER
-	 * store->Index = sampler uniform location
-	 * store->Size = texture type index (1D, 2D, 3D, cube, etc)
-	 */
-	GLint samplerUniform
-	    = _mesa_add_sampler(prog->Parameters, varName, datatype);
-	store = _slang_new_ir_storage(PROGRAM_SAMPLER, samplerUniform, texIndex);
-#ifdef SCGV_DBG
-	printf("SAMPLER ");
-#endif
+    if (var->type.qualifier == SLANG_QUAL_UNIFORM && prog) {
+        GLint first;
+        const GLint size = uniform_size(&var->type.specifier, var->array_len);
+        const slang_type_specifier *base = uniform_element_type(&var->type.specifier);
+        const GLint sampler = sampler_to_texture_index(base->type);
+        char *signature, *declaration;
+        if (size < 0) {
+            slang_info_log_error(A->log, "Uniform %s is too large", varName);
+            return GL_FALSE;
+        }
+        signature = uniform_type_signature(&var->type.specifier, var->array_len);
+        if (!signature) goto out_of_memory;
+        declaration = qualify_uniform_name(varName, signature);
+        if (!declaration) goto out_of_memory;
+        {
+            GLuint i;
+            const size_t length = strlen(varName);
+            for (i = 0; i < prog->Parameters->NumParameters; i++) {
+                const char *previous = prog->Parameters->Parameters[i].UniformDeclaration;
+                if (previous && strcspn(previous, ".") == length &&
+                    !strncmp(previous, varName, length) && strcmp(previous, declaration)) {
+                    slang_info_log_error(A->log, "Uniform %s redeclared with a different type", varName);
+                    return GL_FALSE;
+                }
+            }
+        }
+        first = add_uniform_leaves(prog, &var->type.specifier, var->array_len, varName);
+        if (first < 0) goto out_of_memory;
+        if (!prog->Parameters->Parameters[first].UniformDeclaration) {
+            prog->Parameters->Parameters[first].UniformDeclaration =
+                _slang_allocation_allowed(SLANG_ALLOC_LINK) ? _mesa_strdup(declaration) : NULL;
+            if (!prog->Parameters->Parameters[first].UniformDeclaration) goto out_of_memory;
+        }
+        store = _slang_new_ir_storage(sampler >= 0 ? PROGRAM_SAMPLER : PROGRAM_UNIFORM,
+                                      base->type == SLANG_SPEC_STRUCT ? -1 : (GLint) first,
+                                      sampler >= 0 ? sampler : size);
     } else if (var->type.qualifier == SLANG_QUAL_UNIFORM) {
-	/* Uniform variable */
-	const GLint size = _slang_sizeof_type_specifier(&var->type.specifier)
-			   * MAX2(var->array_len, 1);
-	if (prog) {
-	    /* user-defined uniform */
-	    if (datatype == GL_NONE) {
-		if (var->type.specifier.type == SLANG_SPEC_STRUCT) {
-		    if (var->array_len ||
-			!add_uniform_struct(prog, &var->type.specifier, varName)) {
-			slang_info_log_error(A->log,
-					     "unsupported member in uniform structure %s",
-					     varName);
-			return GL_FALSE;
-		    }
-		    store = _slang_new_ir_storage(PROGRAM_UNIFORM, -1, size);
-		} else {
-		    slang_info_log_error(A->log,
-					 "invalid datatype for uniform variable %s",
-					 (char *) var->a_name);
-		    return GL_FALSE;
-		}
-	    } else {
-		GLint uniformLoc = _mesa_add_uniform(prog->Parameters, varName,
-						     size, datatype);
-		store = _slang_new_ir_storage(PROGRAM_UNIFORM, uniformLoc, size);
-	    }
-	} else {
-	    /* pre-defined uniform, like gl_ModelviewMatrix */
-	    /* We know it's a uniform, but don't allocate storage unless
-	     * it's really used.
-	     */
-	    store = _slang_new_ir_storage(PROGRAM_STATE_VAR, -1, size);
-	}
-#ifdef SCGV_DBG
-	printf("UNIFORM (sz %d) ", size);
-#endif
+        const GLint size = uniform_size(&var->type.specifier, var->array_len);
+        store = _slang_new_ir_storage(PROGRAM_STATE_VAR, -1, size);
     } else if (var->type.qualifier == SLANG_QUAL_VARYING) {
-	const GLint size = 4; /* XXX fix */
-	if (prog) {
-	    /* user-defined varying */
-	    GLint varyingLoc = _mesa_add_varying(prog->Varying, varName, size);
-	    store = _slang_new_ir_storage(PROGRAM_VARYING, varyingLoc, size);
-	} else {
+        const GLuint elementSize = _slang_sizeof_type_specifier(&var->type.specifier);
+        GLuint size = 4; /* Built-in varying registers retain their fixed layout. */
+        if (prog) {
+            GLint varyingLoc;
+            const slang_type_specifier *base = &var->type.specifier;
+            if (base->type == SLANG_SPEC_ARRAY) base = base->_array;
+            size = elementSize;
+            if (!size || (datatype != GL_FLOAT && datatype != GL_FLOAT_VEC2 &&
+                datatype != GL_FLOAT_VEC3 && datatype != GL_FLOAT_VEC4 &&
+                !_slang_type_is_matrix(base->type))) {
+                slang_info_log_error(A->log, "Invalid varying type for %s", varName);
+                return GL_FALSE;
+            }
+            if (var->array_len) {
+                size = (size + 3) & ~3u;
+                if ((GLuint) var->array_len > INT_MAX / size) {
+                    slang_info_log_error(A->log, "Varying array is too large");
+                    return GL_FALSE;
+                }
+                size *= var->array_len;
+            }
+            varyingLoc = _mesa_add_varying(prog->Varying, varName, size,
+                                           datatype, var->array_len);
+            if (varyingLoc < 0) goto out_of_memory;
+            store = _slang_new_ir_storage(PROGRAM_VARYING, varyingLoc, size);
+        } else {
 	    /* pre-defined varying, like gl_Color or gl_TexCoord */
 	    if (type == SLANG_UNIT_FRAGMENT_BUILTIN) {
 		GLuint swizzle = SWIZZLE_NOOP; /* init to silence compiler warning */
@@ -2984,7 +3466,8 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 						 &swizzle);
 		assert(index >= 0);
 		store = _slang_new_ir_storage(PROGRAM_INPUT, index, size);
-		store->Swizzle = swizzle;
+                if (!store) goto out_of_memory;
+                store->Swizzle = swizzle;
 		assert(index < FRAG_ATTRIB_MAX);
 	    } else {
 		GLint index = _slang_output_index(varName, GL_VERTEX_PROGRAM_ARB);
@@ -3018,6 +3501,7 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 	    GLint size = 4; /* XXX? */
 	    assert(index >= 0);
 	    store = _slang_new_ir_storage(PROGRAM_INPUT, index, size);
+            if (!store) goto out_of_memory;
 	    store->Swizzle = swizzle;
 	}
 #ifdef SCGV_DBG
@@ -3029,6 +3513,7 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 					 &swizzle);
 	GLint size = 4; /* XXX? */
 	store = _slang_new_ir_storage(PROGRAM_INPUT, index, size);
+        if (!store) goto out_of_memory;
 	store->Swizzle = swizzle;
 #ifdef SCGV_DBG
 	printf("INPUT ");
@@ -3060,6 +3545,7 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 
 	/* IR node to declare the variable */
 	n = _slang_gen_var_decl(A, var);
+        if (!n) goto out_of_memory;
 
 	/* IR code for the var's initializer, if present */
 	if (var->initializer) {
@@ -3067,6 +3553,7 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 
 	    /* Generate IR_MOVE instruction to initialize the variable */
 	    lhs = new_node0(IR_VAR);
+            if (!lhs) goto out_of_memory;
 	    lhs->Var = var;
 	    lhs->Store = n->Store;
 
@@ -3074,11 +3561,16 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
 	    _slang_simplify(var->initializer, &A->space, A->atoms);
 
 	    rhs = _slang_gen_operation(A, var->initializer);
-	    assert(rhs);
+            if (!rhs) return GL_FALSE;
 	    init = new_node2(IR_MOVE, lhs, rhs);
 	    n = new_seq(n, init);
 	}
 
+        {
+            GET_CURRENT_CONTEXT(ctx);
+            if (_slang_mempool_failed((slang_mempool *) ctx->Shader.MemPool))
+                goto out_of_memory;
+        }
 	success = _slang_emit_code(n, A->vartable, A->program, GL_FALSE, A->log);
 
 	_slang_free_ir_tree(n);
@@ -3091,7 +3583,15 @@ _slang_codegen_global_variable(slang_assemble_ctx *A, slang_variable *var,
     if (store)
 	var->aux = store;  /* save var's storage info */
 
+    {
+        GET_CURRENT_CONTEXT(ctx);
+        if (_slang_mempool_failed((slang_mempool *) ctx->Shader.MemPool))
+            goto out_of_memory;
+    }
     return success;
+ out_of_memory:
+    slang_info_log_memory(A->log);
+    return GL_FALSE;
 }
 
 
@@ -3154,10 +3654,20 @@ _slang_codegen_function(slang_assemble_ctx * A, slang_function * fun)
     A->curFuncEndLabel = _slang_label_new("__endOfFunc__main");
 
     /* push new vartable scope */
-    _slang_push_var_table(A->vartable);
+    if (!A->curFuncEndLabel || !_slang_push_var_table(A->vartable)) {
+        slang_info_log_memory(A->log);
+        return GL_FALSE;
+    }
 
     /* Generate IR tree for the function body code */
     n = _slang_gen_operation(A, fun->body);
+    {
+        GET_CURRENT_CONTEXT(ctx);
+        if (_slang_mempool_failed((slang_mempool *) ctx->Shader.MemPool)) {
+            slang_info_log_memory(A->log);
+            n = NULL;
+        }
+    }
     if (n)
 	n = new_node1(IR_SCOPE, n);
 
@@ -3174,6 +3684,15 @@ _slang_codegen_function(slang_assemble_ctx * A, slang_function * fun)
 
     /*_slang_label_delete(A->curFuncEndLabel);*/
     A->curFuncEndLabel = NULL;
+
+    /* Label/scope nodes are allocated after the body and must also be complete. */
+    {
+        GET_CURRENT_CONTEXT(ctx);
+        if (_slang_mempool_failed((slang_mempool *) ctx->Shader.MemPool)) {
+            slang_info_log_memory(A->log);
+            return GL_FALSE;
+        }
+    }
 
 #if 0
     printf("************* New AST for %s *****\n", (char*)fun->header.a_name);

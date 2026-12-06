@@ -76,8 +76,7 @@ _mesa_align_malloc(size_t bytes, unsigned long alignment)
 #if defined(HAVE_POSIX_MEMALIGN)
     void *mem;
 
-    (void) posix_memalign(& mem, alignment, bytes);
-    return mem;
+    return posix_memalign(&mem, alignment, bytes) == 0 ? mem : NULL;
 #elif defined(_WIN32) && defined(_MSC_VER)
     return _aligned_malloc(bytes, alignment);
 #else
@@ -85,6 +84,9 @@ _mesa_align_malloc(size_t bytes, unsigned long alignment)
 
     ASSERT(alignment > 0);
 
+    if (alignment > SIZE_MAX - sizeof(void *) ||
+        bytes > SIZE_MAX - alignment - sizeof(void *))
+        return NULL;
     ptr = (uintptr_t) malloc(bytes + alignment + sizeof(void *));
     if (!ptr)
 	return NULL;
@@ -187,6 +189,8 @@ _mesa_align_realloc(void *oldBuffer, size_t oldSize, size_t newSize,
 #else
     const size_t copySize = (oldSize < newSize) ? oldSize : newSize;
     void *newBuf = _mesa_align_malloc(newSize, alignment);
+    if (!newBuf && newSize != 0)
+	return NULL;
     if (newBuf && oldBuffer && copySize > 0) {
 	memcpy(newBuf, oldBuffer, copySize);
     }
@@ -202,13 +206,16 @@ _mesa_align_realloc(void *oldBuffer, size_t oldSize, size_t newSize,
 void *
 _mesa_realloc(void *oldBuffer, size_t oldSize, size_t newSize)
 {
-    const size_t copySize = (oldSize < newSize) ? oldSize : newSize;
-    void *newBuffer = malloc(newSize);
-    if (newBuffer && oldBuffer && copySize > 0)
-	memcpy(newBuffer, oldBuffer, copySize);
-    if (oldBuffer)
+    (void) oldSize;
+    /* Match realloc(3): a failed grow must leave the old allocation live.
+     * The former allocate/copy/free sequence freed oldBuffer even when the
+     * new allocation failed, leaving buffer objects with dangling Data
+     * pointers and their old Size. */
+    if (newSize == 0) {
 	free(oldBuffer);
-    return newBuffer;
+	return NULL;
+    }
+    return realloc(oldBuffer, newSize);
 }
 
 /**
@@ -557,12 +564,15 @@ _mesa_bitcount(unsigned int n)
 GLhalfARB
 _mesa_float_to_half(float val)
 {
-    const int flt = (const int)val;
-    const int flt_m = flt & 0x7fffff;
-    const int flt_e = (flt >> 23) & 0xff;
-    const int flt_s = (flt >> 31) & 0x1;
+    GLuint flt;
+    int flt_m, flt_e, flt_s;
     int s, e, m = 0;
     GLhalfARB result;
+
+    memcpy(&flt, &val, sizeof(flt));
+    flt_m = flt & 0x7fffff;
+    flt_e = (flt >> 23) & 0xff;
+    flt_s = (flt >> 31) & 0x1;
 
     /* sign bit */
     s = flt_s;
@@ -659,7 +669,8 @@ _mesa_half_to_float(GLhalfARB val)
     const int m = val & 0x3ff;
     const int e = (val >> 10) & 0x1f;
     const int s = (val >> 15) & 0x1;
-    int flt_m, flt_e, flt_s, flt;
+    int flt_m, flt_e, flt_s;
+    GLuint flt;
     float result;
 
     /* sign bit */
@@ -690,8 +701,8 @@ _mesa_half_to_float(GLhalfARB val)
 	flt_m = m << 13;
     }
 
-    flt = (flt_s << 31) | (flt_e << 23) | flt_m;
-    result = (int)flt;
+    flt = ((GLuint) flt_s << 31) | ((GLuint) flt_e << 23) | (GLuint) flt_m;
+    memcpy(&result, &flt, sizeof(result));
     return result;
 }
 

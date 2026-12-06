@@ -18,6 +18,10 @@ _slang_label_new(const char *name)
     slang_label *l = (slang_label *) _slang_alloc(sizeof(slang_label));
     if (l) {
 	l->Name = _slang_strdup(name);
+        if (!l->Name) {
+            _slang_free(l);
+            return NULL;
+        }
 	l->Location = -1;
     }
     return l;
@@ -32,9 +36,9 @@ _slang_label_new_unique(const char *name)
     static int id = 1;
     slang_label *l = (slang_label *) _slang_alloc(sizeof(slang_label));
     if (l) {
-	l->Name = (char *) _slang_alloc(strlen(name) + 10);
+	l->Name = (char *) _slang_alloc((GLuint)(strlen(name) + 10));
 	if (!l->Name) {
-	    free(l);
+	    _slang_free(l);
 	    return NULL;
 	}
 	_mesa_sprintf(l->Name, "%s_%d", name, id);

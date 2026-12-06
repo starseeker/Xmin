@@ -67,6 +67,60 @@ typedef struct {
 } slang_emit_info;
 
 
+#ifdef OSMESA_TEST_ALLOCATIONS
+/* Test builds only: fail one selected emission allocation in a serial
+ * regression process. No system memory pressure is used. */
+static GLint TestFailAfter = -1;
+static GLint TestAllocations;
+PUBLIC void
+_mesa_test_slang_fail_after(GLint allocation)
+{
+    TestFailAfter = allocation;
+    TestAllocations = 0;
+}
+PUBLIC GLint
+_mesa_test_slang_allocation_count(void)
+{
+    return TestAllocations;
+}
+#endif
+
+static GLboolean
+emission_allocation(slang_emit_info *emitInfo)
+{
+    if (emitInfo->log->error_flag)
+        return GL_FALSE;
+#ifdef OSMESA_TEST_ALLOCATIONS
+    if (TestAllocations++ == TestFailAfter) {
+        slang_info_log_memory(emitInfo->log);
+        return GL_FALSE;
+    }
+#endif
+    return GL_TRUE;
+}
+
+static void
+emission_memory_error(slang_emit_info *emitInfo)
+{
+    if (!emitInfo->log->error_flag)
+        slang_info_log_memory(emitInfo->log);
+}
+
+
+static GLboolean
+allocate_statevar(slang_emit_info *emitInfo, slang_ir_node *n)
+{
+    if (!emission_allocation(emitInfo))
+        return GL_FALSE;
+    n->Store->Index = _slang_alloc_statevar(n, emitInfo->prog->Parameters);
+    if (n->Store->Index < 0) {
+        emission_memory_error(emitInfo);
+        return GL_FALSE;
+    }
+    return GL_TRUE;
+}
+
+
 
 static struct gl_program *
 new_subroutine(slang_emit_info *emitInfo, GLuint *id)
@@ -74,15 +128,32 @@ new_subroutine(slang_emit_info *emitInfo, GLuint *id)
     GET_CURRENT_CONTEXT(ctx);
     const GLuint n = emitInfo->NumSubroutines;
 
-    emitInfo->Subroutines = (struct gl_program **)
-			    _mesa_realloc(emitInfo->Subroutines,
-					  n * sizeof(struct gl_program *),
-					  (n + 1) * sizeof(struct gl_program *));
-    emitInfo->Subroutines[n] = ctx->Driver.NewProgram(ctx, emitInfo->prog->Target, 0);
-    emitInfo->Subroutines[n]->Parameters = emitInfo->prog->Parameters;
+    struct gl_program **subroutines;
+    struct gl_program *program;
+    if (n == UINT_MAX || (size_t) n + 1 > SIZE_MAX / sizeof(*subroutines)) {
+        emission_memory_error(emitInfo);
+        return NULL;
+    }
+    subroutines = emission_allocation(emitInfo)
+        ? (struct gl_program **) _mesa_realloc(emitInfo->Subroutines,
+                    (size_t) n * sizeof(*subroutines),
+                    ((size_t) n + 1) * sizeof(*subroutines)) : NULL;
+    if (!subroutines) {
+        emission_memory_error(emitInfo);
+        return NULL;
+    }
+    emitInfo->Subroutines = subroutines;
+    program = emission_allocation(emitInfo)
+        ? ctx->Driver.NewProgram(ctx, emitInfo->prog->Target, 0) : NULL;
+    if (!program) {
+        emission_memory_error(emitInfo);
+        return NULL;
+    }
+    program->Parameters = emitInfo->prog->Parameters;
+    emitInfo->Subroutines[n] = program;
     emitInfo->NumSubroutines++;
     *id = n;
-    return emitInfo->Subroutines[n];
+    return program;
 }
 
 
@@ -126,7 +197,7 @@ slang_ir_storage *
 _slang_new_ir_storage(enum register_file file, GLint index, GLint size)
 {
     slang_ir_storage *st;
-    st = (slang_ir_storage *) _slang_alloc(sizeof(slang_ir_storage));
+    st = (slang_ir_storage *) _slang_alloc_ir(sizeof(slang_ir_storage));
     if (st) {
 	st->File = file;
 	st->Index = index;
@@ -147,7 +218,12 @@ alloc_temp_storage(slang_emit_info *emitInfo, slang_ir_node *n, GLint size)
     assert(!n->Var);
     assert(!n->Store);
     assert(size > 0);
-    n->Store = _slang_new_ir_storage(PROGRAM_TEMPORARY, -1, size);
+    n->Store = emission_allocation(emitInfo)
+        ? _slang_new_ir_storage(PROGRAM_TEMPORARY, -1, size) : NULL;
+    if (!n->Store) {
+        emission_memory_error(emitInfo);
+        return GL_FALSE;
+    }
     if (!_slang_alloc_temp(emitInfo->vt, n->Store)) {
 	slang_info_log_error(emitInfo->log,
 			     "Ran out of registers, too many temporaries");
@@ -172,7 +248,6 @@ free_temp_storage(slang_var_table *vt, slang_ir_node *n)
 	if (_slang_is_temp(vt, n->Store)) {
 	    _slang_free_temp(vt, n->Store);
 	    n->Store->Index = -1;
-	    n->Store->Size = -1;
 	    /*free(n->Store);*/ /* XXX leak */
 	    n->Store = NULL;
 	}
@@ -243,10 +318,15 @@ constant_to_src_reg(struct prog_src_register *src, GLfloat val,
     GLint zeroReg;
     GLfloat value[4];
 
+    if (!emission_allocation(emitInfo))
+        return;
     value[0] = val;
     zeroReg = _mesa_add_unnamed_constant(emitInfo->prog->Parameters,
 					 value, 1, &zeroSwizzle);
-    assert(zeroReg >= 0);
+    if (zeroReg < 0) {
+        emission_memory_error(emitInfo);
+        return;
+    }
 
     src->File = PROGRAM_CONSTANT;
     src->Index = zeroReg;
@@ -272,9 +352,20 @@ static struct prog_instruction *
 	_mesa_print_instruction(prog->Instructions + prog->NumInstructions - 1);
     }
 #endif
-    prog->Instructions = _mesa_realloc_instructions(prog->Instructions,
-			 prog->NumInstructions,
-			 prog->NumInstructions + 1);
+    struct prog_instruction *instructions;
+    if (prog->NumInstructions == UINT_MAX) {
+        emission_memory_error(emitInfo);
+        return NULL;
+    }
+    instructions = emission_allocation(emitInfo)
+        ? _mesa_realloc_instructions(prog->Instructions,
+                                    prog->NumInstructions,
+                                    prog->NumInstructions + 1) : NULL;
+    if (!instructions) {
+        emission_memory_error(emitInfo);
+        return NULL;
+    }
+    prog->Instructions = instructions;
     inst = prog->Instructions + prog->NumInstructions;
     prog->NumInstructions++;
     _mesa_init_instructions(inst, 1);
@@ -444,6 +535,8 @@ static struct prog_instruction *
 emit_comment(slang_emit_info *emitInfo, const char *s)
 {
     struct prog_instruction *inst = new_instruction(emitInfo, OPCODE_NOP);
+    if (!inst)
+        return NULL;
     if (inst) {
 	inst->Comment = _mesa_strdup(s);
     }
@@ -480,10 +573,18 @@ emit_arith(slang_emit_info *emitInfo, slang_ir_node *n)
 	n->Opcode == IR_ADD && n->Children[0]->Opcode == IR_MUL) {
 	/* found pattern IR_ADD(IR_MUL(A, B), C) */
 	emit(emitInfo, n->Children[0]->Children[0]);  /* A */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	emit(emitInfo, n->Children[0]->Children[1]);  /* B */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	emit(emitInfo, n->Children[1]);  /* C */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	/* generate MAD instruction */
 	inst = new_instruction(emitInfo, OPCODE_MAD);
+	if (!inst)
+	    return NULL;
 	/* operands: A, B, C: */
 	storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Children[0]->Store);
 	storage_to_src_reg(&inst->SrcReg[1], n->Children[0]->Children[1]->Store);
@@ -495,10 +596,18 @@ emit_arith(slang_emit_info *emitInfo, slang_ir_node *n)
 	       n->Opcode == IR_ADD && n->Children[1]->Opcode == IR_MUL) {
 	/* found pattern IR_ADD(A, IR_MUL(B, C)) */
 	emit(emitInfo, n->Children[0]);  /* A */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	emit(emitInfo, n->Children[1]->Children[0]);  /* B */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	emit(emitInfo, n->Children[1]->Children[1]);  /* C */
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	/* generate MAD instruction */
 	inst = new_instruction(emitInfo, OPCODE_MAD);
+	if (!inst)
+	    return NULL;
 	/* operands: B, C, A */
 	storage_to_src_reg(&inst->SrcReg[0], n->Children[1]->Children[0]->Store);
 	storage_to_src_reg(&inst->SrcReg[1], n->Children[1]->Children[1]->Store);
@@ -514,6 +623,8 @@ emit_arith(slang_emit_info *emitInfo, slang_ir_node *n)
 	/* gen code for children */
 	for (i = 0; i < info->NumParams; i++) {
 	    emit(emitInfo, n->Children[i]);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	    if (!n->Children[i] || !n->Children[i]->Store) {
 		/* error recovery */
 		return NULL;
@@ -522,6 +633,8 @@ emit_arith(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	/* gen this instruction and src registers */
 	inst = new_instruction(emitInfo, info->InstOpcode);
+	if (!inst)
+	    return NULL;
 	for (i = 0; i < info->NumParams; i++)
 	    storage_to_src_reg(&inst->SrcReg[i], n->Children[i]->Store);
 
@@ -560,6 +673,79 @@ emit_arith(slang_emit_info *emitInfo, slang_ir_node *n)
 
 
 /**
+ * Emit a square matrix times vector multiplication as a linear combination
+ * of the matrix's columns.  GLSL matrices are column-major, so this reads
+ * uniform columns directly and needs only one MUL and N-1 MAD instructions.
+ */
+static struct prog_instruction *
+emit_mat_vec_mul(slang_emit_info *emitInfo, slang_ir_node *n)
+{
+    slang_ir_storage matrixSource;
+    slang_ir_storage vectorSource;
+    slang_ir_storage resultSource;
+    struct prog_instruction *inst = NULL;
+    GLuint vectorSwizzle;
+    GLuint resultMask;
+    GLint dimension;
+    GLint column;
+
+    emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
+    emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
+    if (!n->Children[0]->Store || !n->Children[1]->Store)
+	return NULL;
+
+    dimension = (GLint) n->Value[0];
+    assert(dimension >= 2 && dimension <= 4);
+    /* Each column occupies one four-component program register, including
+     * the padding in mat2 and mat3 storage. */
+    assert(n->Children[0]->Store->Size == dimension * 4);
+
+    if (!n->Store)
+	if (!alloc_temp_storage(emitInfo, n, dimension))
+	    return NULL;
+
+    matrixSource = *n->Children[0]->Store;
+    vectorSource = *n->Children[1]->Store;
+    resultSource = *n->Store;
+    matrixSource.Size = 4;
+    matrixSource.Swizzle = SWIZZLE_XYZW;
+    resultSource.Size = 4;
+    resultSource.Swizzle = SWIZZLE_XYZW;
+    vectorSwizzle = vectorSource.Swizzle == SWIZZLE_NOOP
+	? SWIZZLE_XYZW : vectorSource.Swizzle;
+    vectorSource.Size = 1;
+    resultMask = (1U << dimension) - 1U;
+
+    for (column = 0; column < dimension; column++) {
+	const GLuint component = GET_SWZ(vectorSwizzle, column);
+
+	matrixSource.Index = n->Children[0]->Store->Index + column;
+	vectorSource.Swizzle = MAKE_SWIZZLE4(component, component,
+					     component, component);
+	inst = new_instruction(emitInfo,
+			       column == 0 ? OPCODE_MUL : OPCODE_MAD);
+	if (!inst)
+	    return NULL;
+	inst->DstReg.File = n->Store->File;
+	inst->DstReg.Index = n->Store->Index;
+	inst->DstReg.WriteMask = resultMask;
+	storage_to_src_reg(&inst->SrcReg[0], &matrixSource);
+	storage_to_src_reg(&inst->SrcReg[1], &vectorSource);
+	if (column != 0)
+	    storage_to_src_reg(&inst->SrcReg[2], &resultSource);
+    }
+
+    free_temp_storage(emitInfo->vt, n->Children[0]);
+    free_temp_storage(emitInfo->vt, n->Children[1]);
+    return inst;
+}
+
+
+/**
  * Emit code for == and != operators.  These could normally be handled
  * by emit_arith() except we need to be able to handle structure comparisons.
  */
@@ -573,7 +759,11 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* gen code for children */
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
     emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     assert(n->Children[0]->Store->Size == n->Children[1]->Store->Size);
     size = n->Children[0]->Store->Size;
@@ -588,6 +778,8 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	opcode = n->Opcode == IR_EQUAL ? OPCODE_SEQ : OPCODE_SNE;
 	inst = new_instruction(emitInfo, opcode);
+	if (!inst)
+	    return NULL;
 	storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
 	storage_to_src_reg(&inst->SrcReg[1], n->Children[1]->Store);
 	storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
@@ -615,6 +807,8 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	/* Compute equality, inequality (tmp1 = (A ?= B)) */
 	inst = new_instruction(emitInfo, OPCODE_SNE);
+	if (!inst)
+	    return NULL;
 	storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
 	storage_to_src_reg(&inst->SrcReg[1], n->Children[1]->Store);
 	storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
@@ -622,6 +816,8 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	/* Compute tmp2 = DOT(tmp1, tmp1)  (reduction) */
 	inst = new_instruction(emitInfo, dotOp);
+	if (!inst)
+	    return NULL;
 	storage_to_src_reg(&inst->SrcReg[0], n->Store);
 	storage_to_src_reg(&inst->SrcReg[1], n->Store);
 	inst->SrcReg[0].Swizzle = inst->SrcReg[1].Swizzle = swizzle; /*override*/
@@ -634,8 +830,12 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 	if (n->Opcode == IR_EQUAL) {
 	    /* compute tmp2.x = !tmp2.x  via tmp2.x = (tmp2.x == 0) */
 	    inst = new_instruction(emitInfo, OPCODE_SEQ);
+	    if (!inst)
+	        return NULL;
 	    storage_to_src_reg(&inst->SrcReg[0], n->Store);
 	    constant_to_src_reg(&inst->SrcReg[1], 0.0, emitInfo);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	    storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
 	    inst->Comment = _mesa_strdup("Invert true/false");
 	}
@@ -646,6 +846,8 @@ emit_compare(slang_emit_info *emitInfo, slang_ir_node *n)
 	/*printf("BEGIN COMPARE size %d\n", num);*/
 	for (i = 0; i < num; i++) {
 	    inst = new_instruction(emitInfo, opcode);
+	    if (!inst)
+	        return NULL;
 	    inst->SrcReg[0].File = n->Children[0]->Store->File;
 	    inst->SrcReg[0].Index = n->Children[0]->Store->Index + i;
 	    inst->SrcReg[1].File = n->Children[1]->Store->File;
@@ -691,6 +893,8 @@ emit_clamp(slang_emit_info *emitInfo, slang_ir_node *n)
 
     //inst = emit(emitInfo, n->Children[0]);
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     /* If lower limit == 0.0 and upper limit == 1.0,
      *    set prev instruction's SaturateMode field to SATURATE_ZERO_ONE.
@@ -726,7 +930,11 @@ emit_clamp(slang_emit_info *emitInfo, slang_ir_node *n)
 	    return NULL;
 
     emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
     emit(emitInfo, n->Children[2]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     /* Some GPUs don't allow reading from output registers.  So if the
      * dest for this clamp() is an output reg, we can't use that reg for
@@ -739,12 +947,16 @@ emit_clamp(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* tmp = max(ch[0], ch[1]) */
     inst = new_instruction(emitInfo, OPCODE_MAX);
+    if (!inst)
+        return NULL;
     storage_to_dst_reg(&inst->DstReg, tmpNode.Store, n->Writemask);
     storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
     storage_to_src_reg(&inst->SrcReg[1], n->Children[1]->Store);
 
     /* n->dest = min(tmp, ch[2]) */
     inst = new_instruction(emitInfo, OPCODE_MIN);
+    if (!inst)
+        return NULL;
     storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
     storage_to_src_reg(&inst->SrcReg[0], tmpNode.Store);
     storage_to_src_reg(&inst->SrcReg[1], n->Children[2]->Store);
@@ -765,12 +977,16 @@ emit_negation(slang_emit_info *emitInfo, slang_ir_node *n)
     struct prog_instruction *inst;
 
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     if (!n->Store)
 	if (!alloc_temp_storage(emitInfo, n, n->Children[0]->Store->Size))
 	    return NULL;
 
     inst = new_instruction(emitInfo, OPCODE_MOV);
+    if (!inst)
+        return NULL;
     storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
     storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
     inst->SrcReg[0].NegateBase = NEGATE_XYZW;
@@ -804,58 +1020,45 @@ emit_label(slang_emit_info *emitInfo, const slang_ir_node *n)
 static struct prog_instruction *
 emit_fcall(slang_emit_info *emitInfo, slang_ir_node *n)
 {
-    struct gl_program *progSave;
+    struct gl_program *progSave = emitInfo->prog;
+    struct gl_program *sub;
     struct prog_instruction *inst;
     GLuint subroutineId;
-
     assert(n->Opcode == IR_CALL);
     assert(n->Label);
-
-    /* save/push cur program */
-    progSave = emitInfo->prog;
-    emitInfo->prog = new_subroutine(emitInfo, &subroutineId);
-
-    _slang_label_set_location(n->Label, emitInfo->prog->NumInstructions,
-			      emitInfo->prog);
-
+    sub = new_subroutine(emitInfo, &subroutineId);
+    if (!sub)
+        return NULL;
+    emitInfo->prog = sub;
+    _slang_label_set_location(n->Label, sub->NumInstructions, sub);
     if (emitInfo->EmitBeginEndSub) {
-	/* BGNSUB isn't a real instruction.
-	 * We require a label (i.e. "foobar:") though, if we're going to
-	 * print the program in the NV format.  The BNGSUB instruction is
-	 * really just a NOP to attach the label to.
-	 */
-	inst = new_instruction(emitInfo, OPCODE_BGNSUB);
-	inst->Comment = _mesa_strdup(n->Label->Name);
+        inst = new_instruction(emitInfo, OPCODE_BGNSUB);
+        if (!inst) goto done;
+        inst->Comment = _mesa_strdup(n->Label->Name);
     }
-
-    /* body of function: */
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag) goto done;
     n->Store = n->Children[0]->Store;
-
-    /* add RET instruction now, if needed */
     inst = prev_instruction(emitInfo);
     if (inst && inst->Opcode != OPCODE_RET) {
-	new_instruction(emitInfo, OPCODE_RET);
+        if (!new_instruction(emitInfo, OPCODE_RET)) goto done;
     }
-
     if (emitInfo->EmitBeginEndSub) {
-	inst = new_instruction(emitInfo, OPCODE_ENDSUB);
-	inst->Comment = _mesa_strdup(n->Label->Name);
+        inst = new_instruction(emitInfo, OPCODE_ENDSUB);
+        if (!inst) goto done;
+        inst->Comment = _mesa_strdup(n->Label->Name);
     }
-
-    /* pop/restore cur program */
     emitInfo->prog = progSave;
-
-    /* emit the function call */
     inst = new_instruction(emitInfo, OPCODE_CAL);
-    /* The branch target is just the subroutine number (changed later) */
+    if (!inst)
+        return NULL;
     inst->BranchTarget = subroutineId;
     inst->Comment = _mesa_strdup(n->Label->Name);
-    assert(inst->BranchTarget >= 0);
-
     return inst;
+ done:
+    emitInfo->prog = progSave;
+    return NULL;
 }
-
 
 /**
  * Emit code for a 'return' statement.
@@ -868,6 +1071,8 @@ emit_return(slang_emit_info *emitInfo, slang_ir_node *n)
     assert(n->Opcode == IR_RETURN);
     assert(n->Label);
     inst = new_instruction(emitInfo, OPCODE_RET);
+    if (!inst)
+        return NULL;
     inst->DstReg.CondMask = COND_TR;  /* always return */
     return inst;
 }
@@ -882,6 +1087,8 @@ emit_kill(slang_emit_info *emitInfo)
      * Note that ARB-KILL depends on sign of vector operand.
      */
     inst = new_instruction(emitInfo, OPCODE_KIL_NV);
+    if (!inst)
+        return NULL;
     inst->DstReg.CondMask = COND_TR;  /* always branch */
 
     assert(emitInfo->prog->Target == GL_FRAGMENT_PROGRAM_ARB);
@@ -897,15 +1104,25 @@ emit_tex(slang_emit_info *emitInfo, slang_ir_node *n)
 {
     struct prog_instruction *inst;
 
+    (void) emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag) return NULL;
     (void) emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     if (n->Opcode == IR_TEX) {
 	inst = new_instruction(emitInfo, OPCODE_TEX);
+	if (!inst)
+	    return NULL;
     } else if (n->Opcode == IR_TEXB) {
 	inst = new_instruction(emitInfo, OPCODE_TXB);
+	if (!inst)
+	    return NULL;
     } else {
 	assert(n->Opcode == IR_TEXP);
 	inst = new_instruction(emitInfo, OPCODE_TXP);
+	if (!inst)
+	    return NULL;
     }
 
     if (!n->Store)
@@ -943,6 +1160,8 @@ emit_move(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* lhs */
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
     if (!n->Children[0]->Store || n->Children[0]->Store->Index < 0) {
 	/* an error should have been already recorded */
 	return NULL;
@@ -951,6 +1170,8 @@ emit_move(slang_emit_info *emitInfo, slang_ir_node *n)
     /* rhs */
     assert(n->Children[1]);
     inst = emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     if (!n->Children[1]->Store || n->Children[1]->Store->Index < 0) {
 	if (!emitInfo->log->text) {
@@ -976,10 +1197,10 @@ emit_move(slang_emit_info *emitInfo, slang_ir_node *n)
 	const slang_ir_storage *rhs = n->Children[1]->Store;
 	const GLboolean scalar_ok = (rhs->Size != 1) ||
 	    (inst->DstReg.WriteMask ==
-	     (WRITEMASK_X << GET_SWZ(rhs->Swizzle, 0)));
+	     (GLuint)(WRITEMASK_X << GET_SWZ(rhs->Swizzle, 0)));
 	if (_slang_is_temp(emitInfo->vt, rhs) &&
-	    (inst->DstReg.File == rhs->File) &&
-	    (inst->DstReg.Index == rhs->Index) &&
+	    (inst->DstReg.File == (GLuint)rhs->File) &&
+	    (inst->DstReg.Index == (GLint)rhs->Index) &&
 	    scalar_ok) {
 	    /* Peephole optimization:
 	     * The Right-Hand-Side has its results in a temporary place.
@@ -1011,6 +1232,8 @@ emit_move(slang_emit_info *emitInfo, slang_ir_node *n)
 	    srcStore.Size = 4;
 	    while (size >= 4) {
 		inst = new_instruction(emitInfo, OPCODE_MOV);
+		if (!inst)
+		    return NULL;
 		inst->Comment = _mesa_strdup("IR_MOVE block");
 		storage_to_dst_reg(&inst->DstReg, &dstStore, n->Writemask);
 		storage_to_src_reg(&inst->SrcReg[0], &srcStore);
@@ -1022,6 +1245,8 @@ emit_move(slang_emit_info *emitInfo, slang_ir_node *n)
 	    /* single register move */
 	    char *srcAnnot, *dstAnnot;
 	    inst = new_instruction(emitInfo, OPCODE_MOV);
+	    if (!inst)
+	        return NULL;
 	    assert(n->Children[0]->Store->Index >= 0);
 	    storage_to_dst_reg(&inst->DstReg, n->Children[0]->Store, n->Writemask);
 	    storage_to_src_reg(&inst->SrcReg[0], n->Children[1]->Store);
@@ -1052,6 +1277,8 @@ emit_cond(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* emit code for the expression */
     inst = emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     if (!n->Children[0]->Store) {
 	/* error recovery */
@@ -1064,8 +1291,8 @@ emit_cond(slang_emit_info *emitInfo, slang_ir_node *n)
     if (emitInfo->EmitCondCodes) {
 	if (inst &&
 	    n->Children[0]->Store &&
-	    inst->DstReg.File == n->Children[0]->Store->File &&
-	    inst->DstReg.Index == n->Children[0]->Store->Index) {
+	    inst->DstReg.File == (GLuint)n->Children[0]->Store->File &&
+	    inst->DstReg.Index == (GLint)n->Children[0]->Store->Index) {
 	    /* The previous instruction wrote to the register who's value
 	     * we're testing.  Just fix that instruction so that the
 	     * condition codes are computed.
@@ -1081,6 +1308,8 @@ emit_cond(slang_emit_info *emitInfo, slang_ir_node *n)
 	    if (!alloc_temp_storage(emitInfo, n, 1))
 		return NULL;
 	    inst = new_instruction(emitInfo, OPCODE_MOV);
+	    if (!inst)
+	        return NULL;
 	    inst->CondUpdate = GL_TRUE;
 	    storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
 	    storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
@@ -1118,6 +1347,8 @@ emit_not(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* child expr */
     inst = emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
 #if PEEPHOLE_OPTIMIZATIONS
     if (inst) {
@@ -1138,9 +1369,13 @@ emit_not(slang_emit_info *emitInfo, slang_ir_node *n)
 	    return NULL;
 
     inst = new_instruction(emitInfo, OPCODE_SEQ);
+    if (!inst)
+        return NULL;
     storage_to_dst_reg(&inst->DstReg, n->Store, n->Writemask);
     storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
     constant_to_src_reg(&inst->SrcReg[1], 0.0, emitInfo);
+    if (emitInfo->log->error_flag)
+        return NULL;
     free_temp_storage(emitInfo->vt, n->Children[0]);
 
     inst->Comment = _mesa_strdup("NOT");
@@ -1159,6 +1394,8 @@ emit_if(slang_emit_info *emitInfo, slang_ir_node *n)
     {
 	struct prog_instruction *inst;
 	inst = emit(emitInfo, n->Children[0]);
+	if (emitInfo->log->error_flag)
+	    return NULL;
 	if (emitInfo->EmitCondCodes) {
 	    if (!inst) {
 		/* error recovery */
@@ -1175,6 +1412,8 @@ emit_if(slang_emit_info *emitInfo, slang_ir_node *n)
     ifInstLoc = prog->NumInstructions;
     if (emitInfo->EmitHighLevelInstructions) {
 	struct prog_instruction *ifInst = new_instruction(emitInfo, OPCODE_IF);
+	if (!ifInst)
+	    return NULL;
 	if (emitInfo->EmitCondCodes) {
 	    ifInst->DstReg.CondMask = COND_NE;  /* if cond is non-zero */
 	    /* only test the cond code (1 of 4) that was updated by the
@@ -1188,6 +1427,8 @@ emit_if(slang_emit_info *emitInfo, slang_ir_node *n)
     } else {
 	/* conditional jump to else, or endif */
 	struct prog_instruction *ifInst = new_instruction(emitInfo, OPCODE_BRA);
+	if (!ifInst)
+	    return NULL;
 	ifInst->DstReg.CondMask = COND_EQ;  /* BRA if cond is zero */
 	ifInst->Comment = _mesa_strdup("if zero");
 	ifInst->DstReg.CondSwizzle = writemask_to_swizzle(condWritemask);
@@ -1195,21 +1436,29 @@ emit_if(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* if body */
     emit(emitInfo, n->Children[1]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     if (n->Children[2]) {
 	/* have else body */
 	elseInstLoc = prog->NumInstructions;
 	if (emitInfo->EmitHighLevelInstructions) {
 	    (void) new_instruction(emitInfo, OPCODE_ELSE);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	} else {
 	    /* jump to endif instruction */
 	    struct prog_instruction *inst;
 	    inst = new_instruction(emitInfo, OPCODE_BRA);
+	    if (!inst)
+	        return NULL;
 	    inst->Comment = _mesa_strdup("else");
 	    inst->DstReg.CondMask = COND_TR;  /* always branch */
 	}
 	prog->Instructions[ifInstLoc].BranchTarget = prog->NumInstructions;
 	emit(emitInfo, n->Children[2]);
+	if (emitInfo->log->error_flag)
+	    return NULL;
     } else {
 	/* no else body */
 	prog->Instructions[ifInstLoc].BranchTarget = prog->NumInstructions;
@@ -1217,6 +1466,8 @@ emit_if(slang_emit_info *emitInfo, slang_ir_node *n)
 
     if (emitInfo->EmitHighLevelInstructions) {
 	(void) new_instruction(emitInfo, OPCODE_ENDIF);
+	if (emitInfo->log->error_flag)
+	    return NULL;
     }
 
     if (n->Children[2]) {
@@ -1238,25 +1489,35 @@ emit_loop(slang_emit_info *emitInfo, slang_ir_node *n)
     beginInstLoc = prog->NumInstructions;
     if (emitInfo->EmitHighLevelInstructions) {
 	(void) new_instruction(emitInfo, OPCODE_BGNLOOP);
+	if (emitInfo->log->error_flag)
+	    return NULL;
     }
 
     /* body */
     emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
     /* tail */
     if (n->Children[1]) {
 	if (emitInfo->EmitComments)
 	    emit_comment(emitInfo, "Loop tail code:");
 	emit(emitInfo, n->Children[1]);
+	if (emitInfo->log->error_flag)
+	    return NULL;
     }
 
     endInstLoc = prog->NumInstructions;
     if (emitInfo->EmitHighLevelInstructions) {
 	/* emit OPCODE_ENDLOOP */
 	endInst = new_instruction(emitInfo, OPCODE_ENDLOOP);
+	if (!endInst)
+	    return NULL;
     } else {
 	/* emit unconditional BRA-nch */
 	endInst = new_instruction(emitInfo, OPCODE_BRA);
+	if (!endInst)
+	    return NULL;
 	endInst->DstReg.CondMask = COND_TR;  /* always true */
     }
     /* ENDLOOP's BranchTarget points to the BGNLOOP inst */
@@ -1313,6 +1574,8 @@ emit_cont_break(slang_emit_info *emitInfo, slang_ir_node *n)
 		emit_comment(emitInfo, "continue - tail code:");
 	    }
 	    emit(emitInfo, n->Parent->Children[1]);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	}
     }
 
@@ -1324,6 +1587,8 @@ emit_cont_break(slang_emit_info *emitInfo, slang_ir_node *n)
     }
     n->InstLocation = emitInfo->prog->NumInstructions;
     inst = new_instruction(emitInfo, opcode);
+    if (!inst)
+        return NULL;
     inst->DstReg.CondMask = COND_TR;  /* always true */
     return inst;
 }
@@ -1343,6 +1608,8 @@ emit_cont_break_if_true(slang_emit_info *emitInfo, slang_ir_node *n)
 
     /* evaluate condition expr, setting cond codes */
     inst = emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
     if (emitInfo->EmitCondCodes) {
 	assert(inst);
 	inst->CondUpdate = GL_TRUE;
@@ -1360,6 +1627,8 @@ emit_cont_break_if_true(slang_emit_info *emitInfo, slang_ir_node *n)
 	     */
 	    const GLuint condWritemask = inst->DstReg.WriteMask;
 	    inst = new_instruction(emitInfo, opcode);
+	    if (!inst)
+	        return NULL;
 	    inst->DstReg.CondMask = COND_NE;
 	    inst->DstReg.CondSwizzle = writemask_to_swizzle(condWritemask);
 	    return inst;
@@ -1371,11 +1640,17 @@ emit_cont_break_if_true(slang_emit_info *emitInfo, slang_ir_node *n)
 	    GLint ifInstLoc;
 	    ifInstLoc = emitInfo->prog->NumInstructions;
 	    inst = new_instruction(emitInfo, OPCODE_IF);
+	    if (!inst)
+	        return NULL;
 	    storage_to_src_reg(&inst->SrcReg[0], n->Children[0]->Store);
 	    n->InstLocation = emitInfo->prog->NumInstructions;
 
 	    new_instruction(emitInfo, opcode);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	    inst = new_instruction(emitInfo, OPCODE_ENDIF);
+	    if (!inst)
+	        return NULL;
 
 	    emitInfo->prog->Instructions[ifInstLoc].BranchTarget
 		= emitInfo->prog->NumInstructions;
@@ -1385,6 +1660,8 @@ emit_cont_break_if_true(slang_emit_info *emitInfo, slang_ir_node *n)
 	const GLuint condWritemask = inst->DstReg.WriteMask;
 	assert(emitInfo->EmitCondCodes);
 	inst = new_instruction(emitInfo, OPCODE_BRA);
+	if (!inst)
+	    return NULL;
 	inst->DstReg.CondMask = COND_NE;
 	inst->DstReg.CondSwizzle = writemask_to_swizzle(condWritemask);
 	return inst;
@@ -1434,6 +1711,8 @@ emit_swizzle(slang_emit_info *emitInfo, slang_ir_node *n)
     struct prog_instruction *inst;
 
     inst = emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
 
 #ifdef DEBUG
     {
@@ -1475,24 +1754,122 @@ emit_array_element(slang_emit_info *emitInfo, slang_ir_node *n)
 {
     assert(n->Store);
     assert(n->Store->File != PROGRAM_UNDEFINED);
+    if (n->Store->File == PROGRAM_SAMPLER) {
+        emit(emitInfo, n->Children[0]);
+        if (emitInfo->log->error_flag) return NULL;
+        if (n->Children[1]->Opcode != IR_FLOAT) {
+            slang_info_log_error(emitInfo->log, "Sampler array index must be constant");
+            return NULL;
+        }
+        n->Store->Index = n->Children[0]->Store->Index + (GLint) n->Children[1]->Value[0];
+        n->Store->Size = n->Children[0]->Store->Size;
+        return NULL;
+    }
     assert(n->Store->Size > 0);
 
     if (n->Store->File == PROGRAM_STATE_VAR) {
-	n->Store->Index = _slang_alloc_statevar(n, emitInfo->prog->Parameters);
+	if (!allocate_statevar(emitInfo, n))
+	    return NULL;
 	return NULL;
     }
 
+    /* Resolve nested array/matrix bases before adding this element's offset. */
+    emit(emitInfo, n->Children[0]);
+    if (emitInfo->log->error_flag)
+        return NULL;
+
+    n->Store->File = n->Children[0]->Store->File;
     if (n->Children[1]->Opcode == IR_FLOAT) {
 	/* Constant index */
 	const GLint arrayAddr = n->Children[0]->Store->Index;
 	const GLint index = (GLint) n->Children[1]->Value[0];
-	n->Store->Index = arrayAddr + index;
+	const GLint registerStride = (n->Store->Size + 3) / 4;
+	n->Store->Index = arrayAddr + index * registerStride;
     } else {
-	/* Variable index - PROBLEM */
+	/* Variable index.  Mesa program source registers already support
+	 * address-register-relative reads.  Materialize the indexed value
+	 * immediately after ARL, since the interpreter has only one address
+	 * register and a later indexed operand may overwrite it before an
+	 * enclosing expression consumes this value. */
 	const GLint arrayAddr = n->Children[0]->Store->Index;
-	const GLint index = 0;
-	_mesa_problem(NULL, "variable array indexes not supported yet!");
-	n->Store->Index = arrayAddr + index;
+	const GLint size = n->Store->Size;
+	const GLint registerStride = (size + 3) / 4;
+	slang_ir_storage source = *n->Store;
+	slang_ir_storage *result;
+	struct prog_instruction *inst;
+	GLint offset;
+
+	emit(emitInfo, n->Children[1]);
+	if (emitInfo->log->error_flag)
+	    return NULL;
+	if (registerStride > 1) {
+	    slang_ir_node scaleNode;
+
+	    _mesa_bzero(&scaleNode, sizeof(scaleNode));
+	    if (!alloc_temp_storage(emitInfo, &scaleNode, 1))
+		return NULL;
+	    inst = new_instruction(emitInfo, OPCODE_MUL);
+	    if (!inst)
+	        return NULL;
+	    storage_to_dst_reg(&inst->DstReg, scaleNode.Store, WRITEMASK_X);
+	    storage_to_src_reg(&inst->SrcReg[0], n->Children[1]->Store);
+	    constant_to_src_reg(&inst->SrcReg[1], (GLfloat) registerStride,
+				emitInfo);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
+	    inst = new_instruction(emitInfo, OPCODE_ARL);
+	    if (!inst)
+	        return NULL;
+	    inst->DstReg.File = PROGRAM_ADDRESS;
+	    inst->DstReg.Index = 0;
+	    inst->DstReg.WriteMask = WRITEMASK_X;
+	    storage_to_src_reg(&inst->SrcReg[0], scaleNode.Store);
+	    free_temp_storage(emitInfo->vt, &scaleNode);
+	} else {
+	    inst = new_instruction(emitInfo, OPCODE_ARL);
+	    if (!inst)
+	        return NULL;
+	    inst->DstReg.File = PROGRAM_ADDRESS;
+	    inst->DstReg.Index = 0;
+	    inst->DstReg.WriteMask = WRITEMASK_X;
+	    storage_to_src_reg(&inst->SrcReg[0], n->Children[1]->Store);
+	}
+
+        result = emission_allocation(emitInfo)
+            ? _slang_new_ir_storage(PROGRAM_TEMPORARY, -1, size) : NULL;
+        if (!result) {
+            emission_memory_error(emitInfo);
+            return NULL;
+        }
+	if (!_slang_alloc_temp(emitInfo->vt, result)) {
+	    slang_info_log_error(emitInfo->log,
+				 "Ran out of registers indexing an array");
+	    if (result)
+		_slang_free(result);
+	    return NULL;
+	}
+	n->Store = result;
+
+	for (offset = 0; offset < size; offset += 4) {
+	    slang_ir_storage sourceChunk = source;
+	    slang_ir_storage resultChunk = *result;
+	    const GLint chunkSize = MIN2(size - offset, 4);
+
+	    sourceChunk.Index = arrayAddr + offset / 4;
+	    sourceChunk.Size = chunkSize;
+	    sourceChunk.Swizzle = SWIZZLE_NOOP;
+	    resultChunk.Index += offset / 4;
+	    resultChunk.Size = chunkSize;
+            if (size > 1) resultChunk.Swizzle = SWIZZLE_NOOP;
+
+	    inst = new_instruction(emitInfo, OPCODE_MOV);
+	    if (!inst)
+	        return NULL;
+	    storage_to_dst_reg(&inst->DstReg, &resultChunk, WRITEMASK_XYZW);
+	    storage_to_src_reg(&inst->SrcReg[0], &sourceChunk);
+	    inst->SrcReg[0].RelAddr = GL_TRUE;
+	}
+	return inst;
     }
     return NULL; /* no instruction */
 }
@@ -1504,19 +1881,13 @@ emit_array_element(slang_emit_info *emitInfo, slang_ir_node *n)
 static struct prog_instruction *
 emit_struct_field(slang_emit_info *emitInfo, slang_ir_node *n)
 {
-    if (n->UniformName && n->Store->Index >= 0) {
-	/* User-defined uniform structures are flattened into separately named
-	 * leaves, so their storage is already fully resolved during codegen.
-	 */
-	return NULL;
-    } else if (n->Store->File == PROGRAM_STATE_VAR) {
-	n->Store->Index = _slang_alloc_statevar(n, emitInfo->prog->Parameters);
-	if (n->Store->Index < 0) {
-	    slang_info_log_error(emitInfo->log, "Error parsing state variable");
+    if (n->Store->File == PROGRAM_STATE_VAR) {
+	if (!allocate_statevar(emitInfo, n))
 	    return NULL;
-	}
     } else {
 	GLint offset = n->FieldOffset / 4;
+        emit(emitInfo, n->Children[0]);
+        if (emitInfo->log->error_flag) return NULL;
 	assert(n->Children[0]->Store->Index >= 0);
 	n->Store->Index = n->Children[0]->Store->Index + offset;
 	if (n->Store->Size == 1) {
@@ -1534,7 +1905,7 @@ static struct prog_instruction *
 emit(slang_emit_info *emitInfo, slang_ir_node *n)
 {
     struct prog_instruction *inst;
-    if (!n)
+    if (!n || emitInfo->log->error_flag)
 	return NULL;
 
     switch (n->Opcode) {
@@ -1543,7 +1914,11 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 	    assert(n->Children[0]);
 	    assert(n->Children[1]);
 	    emit(emitInfo, n->Children[0]);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	    inst = emit(emitInfo, n->Children[1]);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 #if 0
 	    assert(!n->Store);
 #endif
@@ -1552,7 +1927,11 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	case IR_SCOPE:
 	    /* new variable scope */
-	    _slang_push_var_table(emitInfo->vt);
+            if (!emission_allocation(emitInfo) ||
+                !_slang_push_var_table(emitInfo->vt)) {
+                emission_memory_error(emitInfo);
+                return NULL;
+            }
 	    inst = emit(emitInfo, n->Children[0]);
 	    _slang_pop_var_table(emitInfo->vt);
 	    return inst;
@@ -1573,7 +1952,11 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 		}
 	    } else {
 		/* a regular variable */
-		_slang_add_variable(emitInfo->vt, n->Var);
+                if (!emission_allocation(emitInfo) ||
+                    !_slang_add_variable(emitInfo->vt, n->Var)) {
+                    emission_memory_error(emitInfo);
+                    return NULL;
+                }
 		if (!_slang_alloc_var(emitInfo->vt, n->Store)) {
 		    slang_info_log_error(emitInfo->log,
 					 "Ran out of registers, too many variables");
@@ -1607,14 +1990,15 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	    if (n->Store->File == PROGRAM_STATE_VAR &&
 		n->Store->Index < 0) {
-		n->Store->Index = _slang_alloc_statevar(n, emitInfo->prog->Parameters);
+		if (!allocate_statevar(emitInfo, n))
+		    return NULL;
 	    }
 
 	    if (n->Store->Index < 0) {
 		/* probably ran out of registers */
 		return NULL;
 	    }
-	    assert(n->Store->Size > 0);
+	    assert(n->Store->File == PROGRAM_SAMPLER || n->Store->Size > 0);
 	    break;
 
 	case IR_ELEMENT:
@@ -1627,7 +2011,11 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 	case IR_I_TO_F:
 	    /* just move */
 	    emit(emitInfo, n->Children[0]);
+	    if (emitInfo->log->error_flag)
+	        return NULL;
 	    inst = new_instruction(emitInfo, OPCODE_MOV);
+	    if (!inst)
+	        return NULL;
 	    if (!n->Store) {
 		if (!alloc_temp_storage(emitInfo, n, 1))
 		    return NULL;
@@ -1677,6 +2065,9 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 	case IR_LRP:
 	    return emit_arith(emitInfo, n);
 
+	case IR_MAT_VEC_MUL:
+	    return emit_mat_vec_mul(emitInfo, n);
+
 	case IR_EQUAL:
 	case IR_NOTEQUAL:
 	    return emit_compare(emitInfo, n);
@@ -1718,7 +2109,11 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
 
 	case IR_CALL:
 	    /* new variable scope for subroutines/function calls */
-	    _slang_push_var_table(emitInfo->vt);
+            if (!emission_allocation(emitInfo) ||
+                !_slang_push_var_table(emitInfo->vt)) {
+                emission_memory_error(emitInfo);
+                return NULL;
+            }
 	    inst = emit_fcall(emitInfo, n);
 	    _slang_pop_var_table(emitInfo->vt);
 	    return inst;
@@ -1759,74 +2154,60 @@ emit(slang_emit_info *emitInfo, slang_ir_node *n)
  * program and resolves the linking of all the branch/call instructions.
  * XXX this logic should really be part of the linking process...
  */
-static void
+static GLboolean
 _slang_resolve_subroutines(slang_emit_info *emitInfo)
 {
-    GET_CURRENT_CONTEXT(ctx);
     struct gl_program *mainP = emitInfo->prog;
-    GLuint *subroutineLoc, i, total;
-
-    subroutineLoc
-	= (GLuint *) malloc(emitInfo->NumSubroutines * sizeof(GLuint));
-
-    /* total number of instructions */
-    total = mainP->NumInstructions;
-    for (i = 0; i < emitInfo->NumSubroutines; i++) {
-	subroutineLoc[i] = total;
-	total += emitInfo->Subroutines[i]->NumInstructions;
+    struct prog_instruction *instructions;
+    GLuint *subroutineLoc, i, total = mainP->NumInstructions;
+    if (!emitInfo->NumSubroutines)
+        return GL_TRUE;
+    if ((size_t) emitInfo->NumSubroutines > SIZE_MAX / sizeof(*subroutineLoc)) {
+        emission_memory_error(emitInfo);
+        return GL_FALSE;
     }
-
-    /* adjust BrancTargets within the functions */
-    for (i = 0; i < emitInfo->NumSubroutines; i++) {
-	struct gl_program *sub = emitInfo->Subroutines[i];
-	GLuint j;
-	for (j = 0; j < sub->NumInstructions; j++) {
-	    struct prog_instruction *inst = sub->Instructions + j;
-	    if (inst->Opcode != OPCODE_CAL && inst->BranchTarget >= 0) {
-		inst->BranchTarget += subroutineLoc[i];
-	    }
-	}
+    subroutineLoc = emission_allocation(emitInfo)
+        ? (GLuint *) malloc((size_t) emitInfo->NumSubroutines *
+                             sizeof(*subroutineLoc)) : NULL;
+    if (!subroutineLoc) {
+        emission_memory_error(emitInfo);
+        return GL_FALSE;
     }
-
-    /* append subroutines' instructions after main's instructions */
-    mainP->Instructions = _mesa_realloc_instructions(mainP->Instructions,
-			  mainP->NumInstructions,
-			  total);
+    for (i = 0; i < emitInfo->NumSubroutines; i++) {
+        subroutineLoc[i] = total;
+        if (emitInfo->Subroutines[i]->NumInstructions > UINT_MAX - total)
+            goto fail;
+        total += emitInfo->Subroutines[i]->NumInstructions;
+    }
+    instructions = emission_allocation(emitInfo)
+        ? _mesa_realloc_instructions(mainP->Instructions,
+                                    mainP->NumInstructions, total) : NULL;
+    if (!instructions) goto fail;
+    mainP->Instructions = instructions;
     mainP->NumInstructions = total;
     for (i = 0; i < emitInfo->NumSubroutines; i++) {
-	struct gl_program *sub = emitInfo->Subroutines[i];
-	_mesa_copy_instructions(mainP->Instructions + subroutineLoc[i],
-				sub->Instructions,
-				sub->NumInstructions);
-	/* delete subroutine code */
-	sub->Parameters = NULL; /* prevent double-free */
-	_mesa_delete_program(ctx, sub);
+        struct gl_program *sub = emitInfo->Subroutines[i];
+        GLuint j;
+        for (j = 0; j < sub->NumInstructions; j++) {
+            struct prog_instruction *inst = sub->Instructions + j;
+            if (inst->Opcode != OPCODE_CAL && inst->BranchTarget >= 0)
+                inst->BranchTarget += subroutineLoc[i];
+        }
+        _mesa_copy_instructions(mainP->Instructions + subroutineLoc[i],
+                                 sub->Instructions, sub->NumInstructions);
     }
-
-    /* free subroutine list */
-    if (emitInfo->Subroutines) {
-	free(emitInfo->Subroutines);
-	emitInfo->Subroutines = NULL;
-    }
-    emitInfo->NumSubroutines = 0;
-
-    /* Examine CAL instructions.
-     * At this point, the BranchTarget field of the CAL instruction is
-     * the number/id of the subroutine to call (an index into the
-     * emitInfo->Subroutines list).
-     * Translate that into an actual instruction location now.
-     */
     for (i = 0; i < mainP->NumInstructions; i++) {
-	struct prog_instruction *inst = mainP->Instructions + i;
-	if (inst->Opcode == OPCODE_CAL) {
-	    const GLuint f = inst->BranchTarget;
-	    inst->BranchTarget = subroutineLoc[f];
-	}
+        struct prog_instruction *inst = mainP->Instructions + i;
+        if (inst->Opcode == OPCODE_CAL)
+            inst->BranchTarget = subroutineLoc[inst->BranchTarget];
     }
-
     free(subroutineLoc);
+    return GL_TRUE;
+ fail:
+    free(subroutineLoc);
+    emission_memory_error(emitInfo);
+    return GL_FALSE;
 }
-
 
 
 
@@ -1855,23 +2236,25 @@ _slang_emit_code(slang_ir_node *n, slang_var_table *vt,
     }
 
     (void) emit(&emitInfo, n);
-
-    /* finish up by adding the END opcode to program */
-    if (withEnd) {
-	//struct prog_instruction *inst;
-	//inst = new_instruction(&emitInfo, OPCODE_END);
-	new_instruction(&emitInfo, OPCODE_END);
+    if (!log->error_flag && withEnd)
+        (void) new_instruction(&emitInfo, OPCODE_END);
+    success = !log->error_flag && _slang_resolve_subroutines(&emitInfo);
+    /* Subprograms borrow the main program's parameters. Detach them on
+     * every exit, including partial construction and nested-call failure. */
+    {
+        GLuint i;
+        for (i = 0; i < emitInfo.NumSubroutines; i++) {
+            emitInfo.Subroutines[i]->Parameters = NULL;
+            _mesa_delete_program(ctx, emitInfo.Subroutines[i]);
+        }
+        free(emitInfo.Subroutines);
     }
 
-    _slang_resolve_subroutines(&emitInfo);
-
-    success = GL_TRUE;
-
-#if 0
-    printf("*********** End emit code (%u inst):\n", prog->NumInstructions);
-    _mesa_print_program(prog);
-    _mesa_print_program_parameters(ctx,prog);
-#endif
+    if (getenv("OSMESA_GLSL_DUMP")) {
+	printf("*********** End emit code (%u inst):\n", prog->NumInstructions);
+	_mesa_print_program(prog);
+	_mesa_print_program_parameters(ctx, prog);
+    }
 
     return success;
 }

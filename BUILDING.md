@@ -233,7 +233,7 @@ are in `UPSTREAM.toml`.
 
 ```sh
 tools/import-pixman.sh /path/to/pixman-0.46.2
-tools/import-osmesa.sh /path/to/osmesa-13b14a95
+tools/import-osmesa.sh /path/to/osmesa-3cd406a9
 tools/import-dash.sh /path/to/dash-v0.5.13.4-checkout
 ```
 
@@ -242,6 +242,7 @@ its CMake source list from the pinned upstream revision, which already contains
 the neutral separate draw/read-buffer API. Preserve
 `third_party/osmesa/src/drivers/osmesa/xmin_osmesa_adapter.c`; it is
 project-owned and confines Mesa-private types to the dependency boundary.
+The OSMesa archive checksum is for `git archive --format=tar <revision>`.
 
 Protocol and font import/regeneration commands are in `tools/README.md`. Generated
 files are reviewed and committed. No removed Xorg-server, xtrans, Xau, XCB,

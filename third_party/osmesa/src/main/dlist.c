@@ -1996,7 +1996,7 @@ save_Lightfv(GLenum light, GLenum pname, const GLfloat *params)
     Node *n;
     ASSERT_OUTSIDE_SAVE_BEGIN_END_AND_FLUSH(ctx);
     n = ALLOC_INSTRUCTION(ctx, OPCODE_LIGHT, 6);
-    if (OPCODE_LIGHT) {
+    if (n) {
 	GLint i, nParams;
 	n[1].e = light;
 	n[2].e = pname;
@@ -5154,7 +5154,7 @@ save_Materialfv(GLenum face, GLenum pname, const GLfloat * param)
     }
 
     {
-	GLuint bitmask = _mesa_material_bitmask(ctx, face, pname, ~0, NULL);
+	GLuint bitmask = _mesa_material_bitmask(ctx, face, pname, ~0u, NULL);
 	for (i = 0; i < MAT_ATTRIB_MAX; i++)
 	    if (bitmask & (1 << i)) {
 		ctx->ListState.ActiveMaterialSize[i] = args;

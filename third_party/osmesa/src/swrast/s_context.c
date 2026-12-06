@@ -54,6 +54,9 @@ _swrast_update_rasterflags(GLcontext *ctx)
 {
     SWcontext *swrast = SWRAST_CONTEXT(ctx);
     GLbitfield rasterMask = 0;
+    GLuint colorMask;
+
+    memcpy(&colorMask, ctx->Color.ColorMask, sizeof(colorMask));
 
     if (ctx->Color.AlphaEnabled)           rasterMask |= ALPHATEST_BIT;
     if (ctx->Color.BlendEnabled)           rasterMask |= BLEND_BIT;
@@ -62,7 +65,6 @@ _swrast_update_rasterflags(GLcontext *ctx)
     if (ctx->Scissor.Enabled)              rasterMask |= CLIP_BIT;
     if (ctx->Stencil.Enabled)              rasterMask |= STENCIL_BIT;
     if (ctx->Visual.rgbMode) {
-	const GLuint colorMask = *((GLuint *) &ctx->Color.ColorMask);
 	if (colorMask != 0xffffffff)        rasterMask |= MASKING_BIT;
 	if (ctx->Color._LogicOpEnabled)     rasterMask |= LOGIC_OP_BIT;
 	if (ctx->Texture._EnabledUnits)     rasterMask |= TEXTURE_BIT;
@@ -89,7 +91,7 @@ _swrast_update_rasterflags(GLcontext *ctx)
     if (ctx->DrawBuffer->_NumColorDrawBuffers[0] != 1) {
 	/* more than one color buffer designated for writing (or zero buffers) */
 	rasterMask |= MULTI_DRAW_BIT;
-    } else if (ctx->Visual.rgbMode && *((GLuint *) ctx->Color.ColorMask) == 0) {
+    } else if (ctx->Visual.rgbMode && colorMask == 0) {
 	rasterMask |= MULTI_DRAW_BIT; /* all RGBA channels disabled */
     } else if (!ctx->Visual.rgbMode && ctx->Color.IndexMask==0) {
 	rasterMask |= MULTI_DRAW_BIT; /* all color index bits disabled */
@@ -463,8 +465,8 @@ _swrast_invalidate_state(GLcontext *ctx, GLbitfield new_state)
      */
     if (++swrast->StateChanges > 10) {
 	swrast->InvalidateState = _swrast_sleep;
-	swrast->NewState = ~0;
-	new_state = ~0;
+	swrast->NewState = ~0u;
+	new_state = ~0u;
     }
 
     if (new_state & swrast->InvalidateTriangleMask)
@@ -759,7 +761,7 @@ _swrast_CreateContext(GLcontext *ctx)
     if (!swrast)
 	return GL_FALSE;
 
-    swrast->NewState = ~0;
+    swrast->NewState = ~0u;
 
     swrast->choose_point = _swrast_choose_point;
     swrast->choose_line = _swrast_choose_line;
@@ -777,6 +779,11 @@ _swrast_CreateContext(GLcontext *ctx)
 
     swrast->AllowVertexFog = GL_TRUE;
     swrast->AllowPixelFog = GL_TRUE;
+    {
+	const char *stats = getenv("OSMESA_FRAGMENT_STATS");
+	swrast->FragProgStatsEnabled =
+	    stats && stats[0] != '\0' && stats[0] != '0';
+    }
 
     /* Optimized Accum buffer */
     swrast->_IntegerAccumMode = GL_FALSE;
@@ -831,11 +838,28 @@ _swrast_DestroyContext(GLcontext *ctx)
     if (SWRAST_DEBUG) {
 	_mesa_debug(ctx, "_swrast_DestroyContext\n");
     }
+    if (swrast->FragProgStatsEnabled) {
+	fprintf(stderr,
+		"OSMesa fragment stats: simd_groups=%llu "
+		"simd_fragments=%llu eligible_spans=%llu "
+		"scalar_fragments=%llu scalar_single_tails=%llu "
+		"simd_two_tails=%llu simd_three_tails=%llu "
+		"simd_fallbacks=%llu\n",
+		swrast->FragProgSimdGroups,
+		swrast->FragProgSimdFragments,
+		swrast->FragProgSimdEligibleSpans,
+		swrast->FragProgScalarFragments,
+		swrast->FragProgScalarSingleTails,
+		swrast->FragProgSimdTwoTails,
+		swrast->FragProgSimdThreeTails,
+		swrast->FragProgSimdFallbacks);
+    }
 
     free(swrast->SpanArrays);
     if (swrast->ZoomedArrays)
 	free(swrast->ZoomedArrays);
     free(swrast->TexelBuffer);
+    _mesa_destroy_fast_program(swrast->FragProgFast);
     free(swrast);
 
     ctx->swrast_context = 0;

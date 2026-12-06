@@ -203,6 +203,7 @@ slang_type_specifier_copy(slang_type_specifier * x,
 	}
 	if (!slang_struct_construct(z._struct)) {
 	    _slang_free(z._struct);
+            z._struct = NULL;
 	    slang_type_specifier_dtr(&z);
 	    return GL_FALSE;
 	}
@@ -638,6 +639,7 @@ _slang_typeof_operation_(slang_operation * op,
 		    return GL_FALSE;
 		}
 		ti->can_be_referenced = _ti.can_be_referenced;
+                ti->array_len = field->array_len;
 	    } else {
 		GLuint rows;
 		const char *swizzle;

@@ -79,6 +79,7 @@ typedef enum {
     IR_ADD,
     IR_SUB,
     IR_MUL,
+    IR_MAT_VEC_MUL, /* square matrix times matching vector */
     IR_DIV,
     IR_DOT4,
     IR_DOT3,
@@ -161,7 +162,6 @@ typedef struct slang_ir_node_ {
 
     /** special fields depending on Opcode: */
     const char *Field;  /**< If Opcode == IR_FIELD */
-    const char *UniformName; /**< Qualified name for a uniform aggregate/leaf */
     int FieldOffset;  /**< If Opcode == IR_FIELD */
     GLuint Writemask;  /**< If Opcode == IR_MOVE */
     GLfloat Value[4];    /**< If Opcode == IR_FLOAT */

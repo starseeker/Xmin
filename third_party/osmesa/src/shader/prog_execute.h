@@ -75,6 +75,65 @@ _mesa_execute_program(GLcontext *ctx,
 		      const struct gl_program *program,
 		      struct gl_program_machine *machine);
 
+/**
+ * Pre-resolved straight-line program used by the software vertex pipeline.
+ * The object is intentionally opaque: it is valid only while the machine
+ * passed to _mesa_create_fast_program remains at the same address.
+ */
+struct gl_program_fast;
+
+extern struct gl_program_fast *
+_mesa_create_fast_program(GLcontext *ctx,
+			  const struct gl_program *program,
+			  struct gl_program_machine *machine);
+
+extern void
+_mesa_destroy_fast_program(struct gl_program_fast *program);
+
+extern GLboolean
+_mesa_execute_fast_program(const struct gl_program_fast *program);
+
+/**
+ * Report whether a pre-resolved fragment program can execute four fragments
+ * at a time in the software rasterizer's SIMD span path.
+ */
+extern GLboolean
+_mesa_fast_fragment_simd_supported(const struct gl_program_fast *program);
+
+/**
+ * Execute one four-fragment group from the retained fragment machine.
+ *
+ * columns names four active elements in machine->Attribs.  Results are
+ * returned lane-major as RGBA values from FRAG_RESULT_COLR.  GL_FALSE means
+ * the caller must execute the same fragments with the scalar VM.
+ */
+extern GLboolean
+_mesa_execute_fast_fragment_program_simd(
+	const struct gl_program_fast *program,
+	const GLuint columns[4],
+	GLfloat output[4][4]);
+
+/**
+ * Execute the largest four-vertex prefix of a straight-line fast program.
+ *
+ * Input and output strides are byte strides.  The returned count is the
+ * number of vertices written; callers retain the scalar path for any tail or
+ * for programs whose control flow cannot be executed in lockstep.
+ */
+extern GLuint
+_mesa_execute_fast_program_batch(
+	const struct gl_program_fast *program,
+	GLuint count,
+	GLuint numInputs,
+	const GLuint *inputAttributes,
+	const GLuint *inputSizes,
+	const GLuint *inputStrides,
+	const GLubyte *const *inputData,
+	GLuint numOutputs,
+	const GLuint *outputAttributes,
+	GLubyte *const *outputData,
+	const GLuint *outputStrides);
+
 
 #endif /* PROG_EXECUTE_H */
 

@@ -48,8 +48,6 @@
 #include "slang_compile.h"
 #include "slang_link.h"
 
-
-
 /**
  * Allocate a new gl_shader_program object, initialize it.
  */
@@ -725,19 +723,15 @@ _mesa_get_active_uniform(GLcontext *ctx, GLuint program, GLuint index,
 
     ind = 0;
     for (j = 0; j < shProg->Uniforms->NumParameters; j++) {
-	if (shProg->Uniforms->Parameters[j].Type == PROGRAM_UNIFORM ||
-	    shProg->Uniforms->Parameters[j].Type == PROGRAM_SAMPLER) {
+        if (shProg->Uniforms->Parameters[j].UniformActive) {
 	    if (ind == index) {
-		GLuint uSize = shProg->Uniforms->Parameters[j].Size;
 		GLenum uType = shProg->Uniforms->Parameters[j].DataType;
 		/* found it */
 		copy_string(nameOut, maxLength, length,
 			    shProg->Uniforms->Parameters[j].Name);
-		if (size && sizeof_glsl_type(uType)) {
-		    /* convert from floats to 'type' (eg: sizeof(mat4x4)=1) */
-		    if (sizeof_glsl_type(uType))
-			*size = uSize / sizeof_glsl_type(uType);
-		}
+                if (size)
+                    *size = shProg->Uniforms->Parameters[j].ArraySize
+                          ? shProg->Uniforms->Parameters[j].ArraySize : 1;
 		if (type)
 		    *type = uType;
 		return;
@@ -849,7 +843,7 @@ _mesa_get_programiv(GLcontext *ctx, GLuint program,
 	    *params = shProg->Validated;
 	    break;
 	case GL_INFO_LOG_LENGTH:
-	    *params = shProg->InfoLog ? strlen(shProg->InfoLog) + 1 : 0;
+	    *params = shProg->InfoLog ? (GLint)strlen(shProg->InfoLog) + 1 : 0;
 	    break;
 	case GL_ATTACHED_SHADERS:
 	    *params = shProg->NumShaders;
@@ -861,11 +855,14 @@ _mesa_get_programiv(GLcontext *ctx, GLuint program,
 	    *params = _mesa_longest_parameter_name(shProg->Attributes,
 						   PROGRAM_INPUT) + 1;
 	    break;
-	case GL_ACTIVE_UNIFORMS:
-	    *params
-		= _mesa_num_parameters_of_type(shProg->Uniforms, PROGRAM_UNIFORM)
-		  + _mesa_num_parameters_of_type(shProg->Uniforms, PROGRAM_SAMPLER);
-	    break;
+        case GL_ACTIVE_UNIFORMS: {
+            GLuint i;
+            *params = 0;
+            if (shProg->Uniforms)
+                for (i = 0; i < shProg->Uniforms->NumParameters; i++)
+                    if (shProg->Uniforms->Parameters[i].UniformActive) (*params)++;
+            break;
+        }
 	case GL_ACTIVE_UNIFORM_MAX_LENGTH:
 	    *params = MAX2(
 			  _mesa_longest_parameter_name(shProg->Uniforms, PROGRAM_UNIFORM),
@@ -901,10 +898,10 @@ _mesa_get_shaderiv(GLcontext *ctx, GLuint name, GLenum pname, GLint *params)
 	    *params = shader->CompileStatus;
 	    break;
 	case GL_INFO_LOG_LENGTH:
-	    *params = shader->InfoLog ? strlen(shader->InfoLog) + 1 : 0;
+	    *params = shader->InfoLog ? (GLint)strlen(shader->InfoLog) + 1 : 0;
 	    break;
 	case GL_SHADER_SOURCE_LENGTH:
-	    *params = shader->Source ? strlen((char *) shader->Source) + 1 : 0;
+	    *params = shader->Source ? (GLint)strlen((char *) shader->Source) + 1 : 0;
 	    break;
 	default:
 	    _mesa_error(ctx, GL_INVALID_ENUM, "glGetShaderiv(pname)");
@@ -975,7 +972,9 @@ get_uniformfv(GLcontext *ctx, GLuint program, GLint location,
 	= _mesa_lookup_shader_program(ctx, program);
     if (shProg) {
 	GLint i;
-	if (location >= 0 && (GLuint)location < shProg->Uniforms->NumParameters) {
+	if (shProg->LinkStatus && shProg->Uniforms && location >= 0 &&
+            (GLuint) location < shProg->Uniforms->NumParameters &&
+            shProg->Uniforms->Parameters[location].UniformStart) {
 	    GLuint uSize;
 	    GLenum uType;
 	    GLint rows = 0;
@@ -1058,20 +1057,15 @@ _mesa_get_uniform_location(GLcontext *ctx, GLuint program, const GLchar *name)
 {
     struct gl_shader_program *shProg
 	= _mesa_lookup_shader_program(ctx, program);
+    if (!name)
+	return -1;
     if (shProg) {
-	GLuint loc;
-	for (loc = 0; loc < shProg->Uniforms->NumParameters; loc++) {
-	    const struct gl_program_parameter *u
-		    = shProg->Uniforms->Parameters + loc;
-	    /* XXX this is a temporary simplification / short-cut.
-	     * We need to handle things like "e.c[0].b" as seen in the
-	     * GLSL orange book, page 189.
-	     */
-	    if ((u->Type == PROGRAM_UNIFORM ||
-		 u->Type == PROGRAM_SAMPLER) && !strcmp(u->Name, name)) {
-		return loc;
-	    }
-	}
+        if (!shProg->LinkStatus) {
+            _mesa_error(ctx, GL_INVALID_OPERATION, "glGetUniformLocation(program not linked)");
+            return -1;
+        }
+        if (!strncmp(name, "gl_", 3)) return -1;
+        return _mesa_lookup_uniform_location(shProg->Uniforms, name);
     }
     return -1;
 
@@ -1152,6 +1146,8 @@ _mesa_link_program(GLcontext *ctx, GLuint program)
 	return;
     }
 
+    if (ctx->Shader.CurrentProgram == shProg)
+        FLUSH_VERTICES(ctx, _NEW_PROGRAM);
     _slang_link(ctx, program, shProg);
 }
 
@@ -1164,14 +1160,6 @@ _mesa_use_program(GLcontext *ctx, GLuint program)
 {
     struct gl_shader_program *shProg;
 
-    if (ctx->Shader.CurrentProgram &&
-	ctx->Shader.CurrentProgram->Name == program) {
-	/* no-op */
-	return;
-    }
-
-    FLUSH_VERTICES(ctx, _NEW_PROGRAM);
-
     if (program) {
 	shProg = _mesa_lookup_shader_program(ctx, program);
 	if (!shProg) {
@@ -1179,10 +1167,18 @@ _mesa_use_program(GLcontext *ctx, GLuint program)
 			"glUseProgramObjectARB(programObj)");
 	    return;
 	}
+        if (!shProg->LinkStatus) {
+            _mesa_error(ctx, GL_INVALID_OPERATION,
+                        "glUseProgramObjectARB(program not linked)");
+            return;
+        }
     } else {
 	shProg = NULL;
     }
 
+    if (ctx->Shader.CurrentProgram == shProg)
+        return;
+    FLUSH_VERTICES(ctx, _NEW_PROGRAM);
     _mesa_reference_shader_program(ctx, &ctx->Shader.CurrentProgram, shProg);
 }
 
@@ -1210,9 +1206,20 @@ _mesa_uniform(GLcontext *ctx, GLint location, GLsizei count,
     /* The spec says this is GL_INVALID_OPERATION, although it seems like it
      * ought to be GL_INVALID_VALUE
      */
-    if (location < 0 || location >= (GLint) shProg->Uniforms->NumParameters) {
+    if (location < 0 || location >= (GLint) shProg->Uniforms->NumParameters ||
+        !shProg->Uniforms->Parameters[location].UniformStart) {
 	_mesa_error(ctx, GL_INVALID_OPERATION, "glUniform(location)");
 	return;
+    }
+
+    if (count < 0) {
+        _mesa_error(ctx, GL_INVALID_VALUE, "glUniform(count < 0)");
+        return;
+    }
+    if (!count) return;
+    if (count > 1 && !shProg->Uniforms->Parameters[location].ArraySize) {
+        _mesa_error(ctx, GL_INVALID_OPERATION, "glUniform(non-array count)");
+        return;
     }
 
     FLUSH_VERTICES(ctx, _NEW_PROGRAM);
@@ -1223,24 +1230,23 @@ _mesa_uniform(GLcontext *ctx, GLint location, GLsizei count,
      */
     if (shProg->Uniforms->Parameters[location].Type == PROGRAM_SAMPLER) {
 	GLint unit;
-	if (type != GL_INT || count != 1) {
+	if (type != GL_INT) {
 	    _mesa_error(ctx, GL_INVALID_OPERATION,
 			"glUniform(only glUniform1i can be used "
 			"to set sampler uniforms)");
 	    return;
 	}
 	/* check that the sampler (tex unit index) is legal */
-	unit = ((GLint *) values)[0];
-	if ((GLuint)unit >= ctx->Const.MaxTextureImageUnits) {
-	    _mesa_error(ctx, GL_INVALID_VALUE,
-			"glUniform1(invalid sampler/tex unit index)");
-	    return;
-	}
-    }
-
-    if (count < 0) {
-	_mesa_error(ctx, GL_INVALID_VALUE, "glUniform(count < 0)");
-	return;
+        GLsizei n = shProg->Uniforms->Parameters[location].ArraySize;
+        if (!n) n = 1;
+        if (n > count) n = count;
+        for (i = 0; i < n; i++) {
+            unit = ((const GLint *) values)[i];
+            if ((GLuint) unit >= ctx->Const.MaxTextureImageUnits) {
+                _mesa_error(ctx, GL_INVALID_VALUE, "glUniform1(invalid sampler/tex unit index)");
+                return;
+            }
+        }
     }
 
     switch (type) {
@@ -1275,6 +1281,7 @@ _mesa_uniform(GLcontext *ctx, GLint location, GLsizei count,
 	case GL_BOOL_VEC4:
 	    if (elems != sizeof_glsl_type(uType)) {
 		_mesa_error(ctx, GL_INVALID_OPERATION, "glUniform(count mismatch)");
+                return;
 	    }
 	    break;
 	case PROGRAM_SAMPLER:
@@ -1283,16 +1290,13 @@ _mesa_uniform(GLcontext *ctx, GLint location, GLsizei count,
 	    if (shProg->Uniforms->Parameters[location].Type != PROGRAM_SAMPLER
 		&& uType != type) {
 		_mesa_error(ctx, GL_INVALID_OPERATION, "glUniform(type mismatch)");
+                return;
 	    }
 	    break;
     }
 
-    /* XXX if this is a base type, then count must equal 1. However, we
-     * don't have enough information from the compiler to distinguish a
-     * base type from a 1-element array of that type. The standard allows
-     * count to overrun an array, in which case the overflow is ignored.
-     */
-    maxCount = shProg->Uniforms->Parameters[location].Size / elems;
+    maxCount = shProg->Uniforms->Parameters[location].ArraySize;
+    if (!maxCount) maxCount = 1;
     if (count > maxCount) count = maxCount;
 
     for (k = 0; k < count; k++) {
@@ -1350,7 +1354,8 @@ _mesa_uniform_matrix(GLcontext *ctx, GLint cols, GLint rows,
     /* The spec says this is GL_INVALID_OPERATION, although it seems like it
      * ought to be GL_INVALID_VALUE
      */
-    if (location < 0 || location >= (GLint) shProg->Uniforms->NumParameters) {
+    if (location < 0 || location >= (GLint) shProg->Uniforms->NumParameters ||
+        !shProg->Uniforms->Parameters[location].UniformStart) {
 	_mesa_error(ctx, GL_INVALID_OPERATION, "glUniformMatrix(location)");
 	return;
     }
@@ -1361,6 +1366,12 @@ _mesa_uniform_matrix(GLcontext *ctx, GLint cols, GLint rows,
     if (count < 0) {
 	_mesa_error(ctx, GL_INVALID_VALUE, "glUniformMatrix(count < 0)");
 	return;
+    }
+
+    if (shProg->Uniforms->Parameters[location].DataType != matrixType ||
+        (count > 1 && !shProg->Uniforms->Parameters[location].ArraySize)) {
+        _mesa_error(ctx, GL_INVALID_OPERATION, "glUniformMatrix(type or count mismatch)");
+        return;
     }
 
     FLUSH_VERTICES(ctx, _NEW_PROGRAM);

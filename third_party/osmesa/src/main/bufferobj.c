@@ -119,7 +119,7 @@ buffer_object_subdata_range_good(GLcontext * ctx, GLenum target,
 	_mesa_error(ctx, GL_INVALID_OPERATION, "%s", caller);
 	return NULL;
     }
-    if (offset + size > bufObj->Size) {
+    if (offset > bufObj->Size || size > bufObj->Size - offset) {
 	_mesa_error(ctx, GL_INVALID_VALUE,
 		    "%s(size + offset > buffer size)", caller);
 	return NULL;
@@ -148,10 +148,25 @@ _mesa_new_buffer_object(GLcontext *ctx, GLuint name, GLenum target)
     (void) ctx;
 
     obj = MALLOC_STRUCT(gl_buffer_object);
-    _mesa_initialize_buffer_object(obj, name, target);
+    if (obj)
+        _mesa_initialize_buffer_object(obj, name, target);
     return obj;
 }
 
+
+#ifdef OSMESA_TEST_ALLOCATIONS
+_glthread_DECLARE_STATIC_MUTEX(BufferCountLock);
+static GLint LiveBuffers;
+PUBLIC GLint
+_mesa_test_live_buffers(void)
+{
+    GLint count;
+    _glthread_LOCK_MUTEX(BufferCountLock);
+    count = LiveBuffers;
+    _glthread_UNLOCK_MUTEX(BufferCountLock);
+    return count;
+}
+#endif
 
 /**
  * Delete a buffer object.
@@ -163,26 +178,69 @@ void
 _mesa_delete_buffer_object(GLcontext *ctx, struct gl_buffer_object *bufObj)
 {
     (void) ctx;
-
+    if (!bufObj) return;
+#ifdef OSMESA_TEST_ALLOCATIONS
+    if (bufObj->Name) {
+        _glthread_LOCK_MUTEX(BufferCountLock);
+        LiveBuffers--;
+        _glthread_UNLOCK_MUTEX(BufferCountLock);
+    }
+#endif
     if (bufObj->Data)
 	free(bufObj->Data);
+    _glthread_DESTROY_MUTEX(bufObj->Mutex);
     free(bufObj);
 }
 
 
 void
+_mesa_adjust_buffer_object_refcount(GLcontext *ctx,
+                                   struct gl_buffer_object *obj, GLint step)
+{
+    GLboolean destroy;
+    /* The per-context default buffer lives until context destruction. */
+    if (!obj || !obj->Name) return;
+    _glthread_LOCK_MUTEX(obj->Mutex);
+    assert(obj->RefCount > 0);
+    obj->RefCount += step;
+    assert(obj->RefCount >= 0);
+    destroy = obj->RefCount == 0;
+    _glthread_UNLOCK_MUTEX(obj->Mutex);
+    if (destroy)
+        ctx->Driver.DeleteBuffer(ctx, obj);
+}
+
+void
+_mesa_reference_buffer_object(GLcontext *ctx, struct gl_buffer_object **ptr,
+                              struct gl_buffer_object *obj)
+{
+    struct gl_buffer_object *old = *ptr;
+    if (old == obj) return;
+    _mesa_adjust_buffer_object_refcount(ctx, obj, 1);
+    *ptr = obj;
+    _mesa_adjust_buffer_object_refcount(ctx, old, -1);
+}
+
+#ifdef OSMESA_TEST_ALLOCATIONS
+PUBLIC GLint
+_mesa_test_buffer_refcount(GLuint name)
+{
+    GET_CURRENT_CONTEXT(ctx);
+    struct gl_buffer_object *obj = _mesa_lookup_bufferobj(ctx, name);
+    GLint count = -1;
+    if (obj) {
+        _glthread_LOCK_MUTEX(obj->Mutex);
+        count = obj->RefCount;
+        _glthread_UNLOCK_MUTEX(obj->Mutex);
+    }
+    return count;
+}
+#endif
+
+void
 _mesa_unbind_buffer_object(GLcontext *ctx, struct gl_buffer_object *bufObj)
 {
-    if (bufObj != ctx->Array.NullBufferObj) {
-	bufObj->RefCount--;
-	if (bufObj->RefCount <= 0) {
-	    ASSERT(ctx->Array.ArrayBufferObj != bufObj);
-	    ASSERT(ctx->Array.ElementArrayBufferObj != bufObj);
-	    ASSERT(ctx->Array.ArrayObj->Vertex.BufferObj != bufObj);
-	    ASSERT(ctx->Driver.DeleteBuffer);
-	    ctx->Driver.DeleteBuffer(ctx, bufObj);
-	}
-    }
+    _mesa_adjust_buffer_object_refcount(ctx, bufObj, -1);
 }
 
 
@@ -196,8 +254,16 @@ _mesa_initialize_buffer_object(struct gl_buffer_object *obj,
     (void) target;
 
     _mesa_bzero(obj, sizeof(struct gl_buffer_object));
+    _glthread_INIT_MUTEX(obj->Mutex);
     obj->RefCount = 1;
     obj->Name = name;
+#ifdef OSMESA_TEST_ALLOCATIONS
+    if (name) {
+        _glthread_LOCK_MUTEX(BufferCountLock);
+        LiveBuffers++;
+        _glthread_UNLOCK_MUTEX(BufferCountLock);
+    }
+#endif
     obj->Usage = GL_STATIC_DRAW_ARB;
     obj->Access = GL_READ_WRITE_ARB;
 }
@@ -256,11 +322,10 @@ _mesa_buffer_data(GLcontext *ctx, GLenum target, GLsizeiptrARB size,
 {
     void * new_data;
 
-    (void) ctx;
     (void) target;
 
     new_data = _mesa_realloc(bufObj->Data, bufObj->Size, size);
-    if (new_data) {
+    if (new_data || size == 0) {
 	bufObj->Data = (GLubyte *) new_data;
 	bufObj->Size = size;
 	bufObj->Usage = usage;
@@ -268,6 +333,12 @@ _mesa_buffer_data(GLcontext *ctx, GLenum target, GLsizeiptrARB size,
 	if (data) {
 	    memcpy(bufObj->Data, data, size);
 	}
+    } else {
+	/* glBufferData is specified to report allocation failure.  More
+	 * importantly, _mesa_realloc now preserves the preceding store, so a
+	 * failed grow can never leave a live buffer object pointing at freed
+	 * memory. */
+	_mesa_error(ctx, GL_OUT_OF_MEMORY, "glBufferDataARB");
     }
 }
 
@@ -299,9 +370,10 @@ _mesa_buffer_subdata(GLcontext *ctx, GLenum target, GLintptrARB offset,
     (void) target;
 
     /* this should have been caught in _mesa_BufferSubData() */
-    ASSERT(size + offset <= bufObj->Size);
+    ASSERT(offset >= 0 && size >= 0 && offset <= bufObj->Size &&
+           size <= bufObj->Size - offset);
 
-    if (bufObj->Data) {
+    if (size && bufObj->Data) {
 	memcpy((GLubyte *) bufObj->Data + offset, data, size);
     }
 }
@@ -333,7 +405,8 @@ _mesa_buffer_get_subdata(GLcontext *ctx, GLenum target, GLintptrARB offset,
     (void) ctx;
     (void) target;
 
-    if (bufObj->Data && ((GLsizeiptrARB)(size + offset) <= bufObj->Size)) {
+    if (size > 0 && offset >= 0 && offset <= bufObj->Size &&
+        size <= bufObj->Size - offset && bufObj->Data) {
 	memcpy(data, (GLubyte *) bufObj->Data + offset, size);
     }
 }
@@ -401,12 +474,10 @@ _mesa_buffer_unmap(GLcontext *ctx, GLenum target,
 void
 _mesa_init_buffer_objects(GLcontext *ctx)
 {
-    /* Allocate the default buffer object and set refcount so high that
-     * it never gets deleted.
-     */
-    ctx->Array.NullBufferObj = _mesa_new_buffer_object(ctx, 0, 0);
-    if (ctx->Array.NullBufferObj)
-	ctx->Array.NullBufferObj->RefCount = 1000;
+    /* Name zero is an immutable sentinel, never refcounted or deleted.
+     * Shared vertex arrays may outlive the context that initialized them. */
+    static struct gl_buffer_object nullBuffer;
+    ctx->Array.NullBufferObj = &nullBuffer;
 
     ctx->Array.ArrayBufferObj = ctx->Array.NullBufferObj;
     ctx->Array.ElementArrayBufferObj = ctx->Array.NullBufferObj;
@@ -438,33 +509,21 @@ _mesa_validate_pbo_access(GLuint dimensions,
 			  GLsizei width, GLsizei height, GLsizei depth,
 			  GLenum format, GLenum type, const GLvoid *ptr)
 {
+    GLintptr lo, hi;
+    uintptr_t base = (uintptr_t) ptr;
+    GLsizeiptr size = pack->BufferObj->Size;
+
     ASSERT(pack->BufferObj->Name != 0);
-
-    if (pack->BufferObj->Size == 0)
-	/* no buffer! */
-	return GL_FALSE;
-
-    /* get address of first pixel we'll read */
-    const GLvoid *start = _mesa_image_address(dimensions, pack, ptr, width, height,
-				format, type, 0, 0, 0);
-
-    /* get address just past the last pixel we'll read */
-    const GLvoid *end =  _mesa_image_address(dimensions, pack, ptr, width, height,
-			       format, type, depth-1, height-1, width);
-
-    /* buffer size, cast to a pointer */
-    const GLubyte *sizeAddr = ((const GLubyte *) 0) + pack->BufferObj->Size;
-
-    if ((void *)start > (void *)sizeAddr) {
-	/* This will catch negative values / wrap-around */
-	return GL_FALSE;
-    }
-    if ((void *)end > (void *)sizeAddr) {
-	/* Image read goes beyond end of buffer */
-	return GL_FALSE;
-    }
-
-    /* OK! */
+    if (size < 0 || base > (uintptr_t) size ||
+        !_mesa_image_access_bounds(dimensions, pack, width, height, depth,
+                                   format, type, &lo, &hi))
+        return GL_FALSE;
+    /* Do not construct pointers before proving that the complete range,
+     * including inverted rows and a partial final bitmap byte, fits. */
+    if (lo < 0 && (uintptr_t) (-(lo + 1)) + 1 > base)
+        return GL_FALSE;
+    if (hi >= 0 && (uintptr_t) hi > (uintptr_t) size - base)
+        return GL_FALSE;
     return GL_TRUE;
 }
 
@@ -518,8 +577,6 @@ _mesa_BindBufferARB(GLenum target, GLuint buffer)
 
     /* Get pointer to old buffer object (to be unbound) */
     oldBufObj = get_buffer(ctx, target);
-    if (oldBufObj && oldBufObj->Name == buffer)
-	return;   /* rebinding the same buffer object- no change */
 
     /*
      * Get pointer to new buffer object (newBufObj)
@@ -531,37 +588,33 @@ _mesa_BindBufferARB(GLenum target, GLuint buffer)
 	newBufObj = ctx->Array.NullBufferObj;
     } else {
 	/* non-default buffer object */
+        _glthread_LOCK_MUTEX(ctx->Shared->Mutex);
 	newBufObj = _mesa_lookup_bufferobj(ctx, buffer);
 	if (!newBufObj) {
 	    /* if this is a new buffer object id, allocate a buffer object now */
 	    ASSERT(ctx->Driver.NewBufferObject);
 	    newBufObj = ctx->Driver.NewBufferObject(ctx, buffer, target);
 	    if (!newBufObj) {
+		_glthread_UNLOCK_MUTEX(ctx->Shared->Mutex);
 		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glBindBufferARB");
 		return;
 	    }
 	    _mesa_save_buffer_object(ctx, newBufObj);
 	}
+        /* Pin the lookup result before deletion can remove its name. */
+        _mesa_adjust_buffer_object_refcount(ctx, newBufObj, 1);
+        _glthread_UNLOCK_MUTEX(ctx->Shared->Mutex);
     }
 
     /* Make new binding */
     *bindTarget = newBufObj;
-    newBufObj->RefCount++;
 
     /* Pass BindBuffer call to device driver */
     if (ctx->Driver.BindBuffer)
 	ctx->Driver.BindBuffer(ctx, target, newBufObj);
 
     /* decr ref count on old buffer obj, delete if needed */
-    if (oldBufObj) {
-	oldBufObj->RefCount--;
-	assert(oldBufObj->RefCount >= 0);
-	if (oldBufObj->RefCount == 0) {
-	    assert(oldBufObj->Name != 0);
-	    ASSERT(ctx->Driver.DeleteBuffer);
-	    ctx->Driver.DeleteBuffer(ctx, oldBufObj);
-	}
-    }
+    _mesa_unbind_buffer_object(ctx, oldBufObj);
 }
 
 
@@ -594,52 +647,43 @@ _mesa_DeleteBuffersARB(GLsizei n, const GLuint *ids)
 	    ASSERT(bufObj->Name == ids[i]);
 
 	    if (ctx->Array.ArrayObj->Vertex.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->Vertex.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->Vertex.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->Normal.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->Normal.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->Normal.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->Color.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->Color.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->Color.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->SecondaryColor.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->SecondaryColor.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->SecondaryColor.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->FogCoord.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->FogCoord.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->FogCoord.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->Index.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->Index.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->Index.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    if (ctx->Array.ArrayObj->EdgeFlag.BufferObj == bufObj) {
-		bufObj->RefCount--;
-		ctx->Array.ArrayObj->EdgeFlag.BufferObj = ctx->Array.NullBufferObj;
-		ctx->Array.NullBufferObj->RefCount++;
+		_mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->EdgeFlag.BufferObj,
+                                              ctx->Array.NullBufferObj);
 	    }
 	    for (j = 0; j < MAX_TEXTURE_UNITS; j++) {
 		if (ctx->Array.ArrayObj->TexCoord[j].BufferObj == bufObj) {
-		    bufObj->RefCount--;
-		    ctx->Array.ArrayObj->TexCoord[j].BufferObj = ctx->Array.NullBufferObj;
-		    ctx->Array.NullBufferObj->RefCount++;
+		    _mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->TexCoord[j].BufferObj,
+                                              ctx->Array.NullBufferObj);
 		}
 	    }
 	    for (j = 0; j < VERT_ATTRIB_MAX; j++) {
 		if (ctx->Array.ArrayObj->VertexAttrib[j].BufferObj == bufObj) {
-		    bufObj->RefCount--;
-		    ctx->Array.ArrayObj->VertexAttrib[j].BufferObj = ctx->Array.NullBufferObj;
-		    ctx->Array.NullBufferObj->RefCount++;
+		    _mesa_reference_buffer_object(ctx, &ctx->Array.ArrayObj->VertexAttrib[j].BufferObj,
+                                              ctx->Array.NullBufferObj);
 		}
 	    }
 
@@ -779,8 +823,9 @@ _mesa_BufferDataARB(GLenum target, GLsizeiptrARB size,
     }
 
     if (bufObj->Pointer) {
-	_mesa_error(ctx, GL_INVALID_OPERATION, "glBufferDataARB(buffer is mapped)");
-	return;
+	ctx->Driver.UnmapBuffer(ctx, target, bufObj);
+	bufObj->Access = GL_READ_WRITE_ARB;
+	bufObj->Pointer = NULL;
     }
 
     ASSERT(ctx->Driver.BufferData);

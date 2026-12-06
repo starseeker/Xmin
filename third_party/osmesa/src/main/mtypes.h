@@ -664,6 +664,7 @@ struct gl_enable_attrib {
     GLboolean Separable2D;
     GLboolean CullFace;
     GLboolean DepthTest;
+    GLboolean DepthBoundsTest;
     GLboolean Dither;
     GLboolean Fog;
     GLboolean Histogram;
@@ -723,6 +724,7 @@ struct gl_enable_attrib {
     /* GL_ARB_point_sprite / GL_NV_point_sprite */
     GLboolean PointSprite;
     GLboolean FragmentShaderATI;
+    GLboolean sRGBEnabled;
 };
 
 
@@ -1584,6 +1586,7 @@ struct gl_attrib_node {
  * GL_ARB_vertex/pixel_buffer_object buffer object
  */
 struct gl_buffer_object {
+    _glthread_Mutex Mutex;    /**< Protect shared reference counts. */
     GLint RefCount;
     GLuint Name;
     GLenum Usage;
@@ -2625,7 +2628,7 @@ struct gl_matrix_stack {
 #define _NEW_MULTISAMPLE        0x2000000  /**< __GLcontextRec::Multisample */
 #define _NEW_TRACK_MATRIX       0x4000000  /**< __GLcontextRec::VertexProgram */
 #define _NEW_PROGRAM            0x8000000  /**< __GLcontextRec::VertexProgram */
-#define _NEW_ALL ~0
+#define _NEW_ALL ~0u
 /*@}*/
 
 

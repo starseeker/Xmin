@@ -91,6 +91,62 @@ new_attrib_node(GLbitfield kind)
 }
 
 
+/**
+ * Add an owned state snapshot to a private attribute list.  The caller may
+ * publish the list only after every requested group has been added.
+ */
+static GLboolean
+add_attrib_node(struct gl_attrib_node **head, GLbitfield kind, void *data)
+{
+    struct gl_attrib_node *node;
+
+    if (!data)
+	return GL_FALSE;
+
+    node = new_attrib_node(kind);
+    if (!node) {
+	free(data);
+	return GL_FALSE;
+    }
+
+    node->data = data;
+    node->next = *head;
+    *head = node;
+    return GL_TRUE;
+}
+
+
+static void
+release_texture_state_refs(GLcontext *ctx, struct texture_state *texstate)
+{
+    GLuint u;
+
+    for (u = 0; u < ctx->Const.MaxTextureUnits; u++) {
+	_mesa_reference_texobj(&texstate->SavedRef1D[u], NULL);
+	_mesa_reference_texobj(&texstate->SavedRef2D[u], NULL);
+	_mesa_reference_texobj(&texstate->SavedRef3D[u], NULL);
+	_mesa_reference_texobj(&texstate->SavedRefCube[u], NULL);
+	_mesa_reference_texobj(&texstate->SavedRefRect[u], NULL);
+    }
+}
+
+
+/** Free an unpublished server attribute snapshot without restoring it. */
+static void
+free_attrib_list(GLcontext *ctx, struct gl_attrib_node *head)
+{
+    while (head) {
+	struct gl_attrib_node *next = head->next;
+
+	if (head->kind == GL_TEXTURE_BIT)
+	    release_texture_state_refs(ctx, (struct texture_state *) head->data);
+	free(head->data);
+	free(head);
+	head = next;
+    }
+}
+
+
 void GLAPIENTRY
 _mesa_PushAttrib(GLbitfield mask)
 {
@@ -115,48 +171,50 @@ _mesa_PushAttrib(GLbitfield mask)
     if (mask & GL_ACCUM_BUFFER_BIT) {
 	struct gl_accum_attrib *attr;
 	attr = MALLOC_STRUCT(gl_accum_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Accum, sizeof(struct gl_accum_attrib));
-	newnode = new_attrib_node(GL_ACCUM_BUFFER_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_ACCUM_BUFFER_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_COLOR_BUFFER_BIT) {
 	struct gl_colorbuffer_attrib *attr;
 	attr = MALLOC_STRUCT(gl_colorbuffer_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Color, sizeof(struct gl_colorbuffer_attrib));
-	newnode = new_attrib_node(GL_COLOR_BUFFER_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_COLOR_BUFFER_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_CURRENT_BIT) {
 	struct gl_current_attrib *attr;
 	FLUSH_CURRENT(ctx, 0);
 	attr = MALLOC_STRUCT(gl_current_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Current, sizeof(struct gl_current_attrib));
-	newnode = new_attrib_node(GL_CURRENT_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_CURRENT_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_DEPTH_BUFFER_BIT) {
 	struct gl_depthbuffer_attrib *attr;
 	attr = MALLOC_STRUCT(gl_depthbuffer_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Depth, sizeof(struct gl_depthbuffer_attrib));
-	newnode = new_attrib_node(GL_DEPTH_BUFFER_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_DEPTH_BUFFER_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_ENABLE_BIT) {
 	struct gl_enable_attrib *attr;
 	GLuint i;
 	attr = MALLOC_STRUCT(gl_enable_attrib);
+	if (!attr)
+	    goto oom;
 	/* Copy enable flags from all other attributes into the enable struct. */
 	attr->AlphaTest = ctx->Color.AlphaEnabled;
 	attr->AutoNormal = ctx->Eval.AutoNormal;
@@ -204,6 +262,8 @@ _mesa_PushAttrib(GLbitfield mask)
 	attr->Map2Vertex4 = ctx->Eval.Map2Vertex4;
 	memcpy(attr->Map2Attrib, ctx->Eval.Map2Attrib, sizeof(ctx->Eval.Map2Attrib));
 	attr->Normalize = ctx->Transform.Normalize;
+	attr->DepthBoundsTest = ctx->Depth.BoundsTest;
+	attr->sRGBEnabled = ctx->Color.sRGBEnabled;
 	attr->RasterPositionUnclipped = ctx->Transform.RasterPositionUnclipped;
 	attr->PointSmooth = ctx->Point.SmoothFlag;
 	attr->PointSprite = ctx->Point.PointSprite;
@@ -230,133 +290,131 @@ _mesa_PushAttrib(GLbitfield mask)
 	attr->VertexProgram = ctx->VertexProgram.Enabled;
 	attr->VertexProgramPointSize = ctx->VertexProgram.PointSizeEnabled;
 	attr->VertexProgramTwoSide = ctx->VertexProgram.TwoSideEnabled;
-	newnode = new_attrib_node(GL_ENABLE_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_ENABLE_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_EVAL_BIT) {
 	struct gl_eval_attrib *attr;
 	attr = MALLOC_STRUCT(gl_eval_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Eval, sizeof(struct gl_eval_attrib));
-	newnode = new_attrib_node(GL_EVAL_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_EVAL_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_FOG_BIT) {
 	struct gl_fog_attrib *attr;
 	attr = MALLOC_STRUCT(gl_fog_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Fog, sizeof(struct gl_fog_attrib));
-	newnode = new_attrib_node(GL_FOG_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_FOG_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_HINT_BIT) {
 	struct gl_hint_attrib *attr;
 	attr = MALLOC_STRUCT(gl_hint_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Hint, sizeof(struct gl_hint_attrib));
-	newnode = new_attrib_node(GL_HINT_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_HINT_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_LIGHTING_BIT) {
 	struct gl_light_attrib *attr;
 	FLUSH_CURRENT(ctx, 0);	/* flush material changes */
 	attr = MALLOC_STRUCT(gl_light_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Light, sizeof(struct gl_light_attrib));
-	newnode = new_attrib_node(GL_LIGHTING_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_LIGHTING_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_LINE_BIT) {
 	struct gl_line_attrib *attr;
 	attr = MALLOC_STRUCT(gl_line_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Line, sizeof(struct gl_line_attrib));
-	newnode = new_attrib_node(GL_LINE_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_LINE_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_LIST_BIT) {
 	struct gl_list_attrib *attr;
 	attr = MALLOC_STRUCT(gl_list_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->List, sizeof(struct gl_list_attrib));
-	newnode = new_attrib_node(GL_LIST_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_LIST_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_PIXEL_MODE_BIT) {
 	struct gl_pixel_attrib *attr;
 	attr = MALLOC_STRUCT(gl_pixel_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Pixel, sizeof(struct gl_pixel_attrib));
 	/* push the Read FBO's ReadBuffer state, not ctx->Pixel.ReadBuffer */
 	attr->ReadBuffer = ctx->ReadBuffer->ColorReadBuffer;
-	newnode = new_attrib_node(GL_PIXEL_MODE_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_PIXEL_MODE_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_POINT_BIT) {
 	struct gl_point_attrib *attr;
 	attr = MALLOC_STRUCT(gl_point_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Point, sizeof(struct gl_point_attrib));
-	newnode = new_attrib_node(GL_POINT_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_POINT_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_POLYGON_BIT) {
 	struct gl_polygon_attrib *attr;
 	attr = MALLOC_STRUCT(gl_polygon_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Polygon, sizeof(struct gl_polygon_attrib));
-	newnode = new_attrib_node(GL_POLYGON_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_POLYGON_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_POLYGON_STIPPLE_BIT) {
 	GLuint *stipple;
 	stipple = (GLuint *) malloc(32*sizeof(GLuint));
+	if (!stipple)
+	    goto oom;
 	memcpy(stipple, ctx->PolygonStipple, 32*sizeof(GLuint));
-	newnode = new_attrib_node(GL_POLYGON_STIPPLE_BIT);
-	newnode->data = stipple;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_POLYGON_STIPPLE_BIT, stipple))
+	    goto oom;
     }
 
     if (mask & GL_SCISSOR_BIT) {
 	struct gl_scissor_attrib *attr;
 	attr = MALLOC_STRUCT(gl_scissor_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Scissor, sizeof(struct gl_scissor_attrib));
-	newnode = new_attrib_node(GL_SCISSOR_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_SCISSOR_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_STENCIL_BUFFER_BIT) {
 	struct gl_stencil_attrib *attr;
 	attr = MALLOC_STRUCT(gl_stencil_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Stencil, sizeof(struct gl_stencil_attrib));
-	newnode = new_attrib_node(GL_STENCIL_BUFFER_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_STENCIL_BUFFER_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_TEXTURE_BIT) {
@@ -364,8 +422,12 @@ _mesa_PushAttrib(GLbitfield mask)
 	GLuint u;
 
 	if (!texstate) {
-	    _mesa_error(ctx, GL_OUT_OF_MEMORY, "glPushAttrib(GL_TEXTURE_BIT)");
-	    goto end;
+	    goto oom;
+	}
+	newnode = new_attrib_node(GL_TEXTURE_BIT);
+	if (!newnode) {
+	    free(texstate);
+	    goto oom;
 	}
 
 	_mesa_lock_context_textures(ctx);
@@ -400,7 +462,6 @@ _mesa_PushAttrib(GLbitfield mask)
 
 	_mesa_unlock_context_textures(ctx);
 
-	newnode = new_attrib_node(GL_TEXTURE_BIT);
 	newnode->data = texstate;
 	newnode->next = head;
 	head = newnode;
@@ -409,37 +470,41 @@ _mesa_PushAttrib(GLbitfield mask)
     if (mask & GL_TRANSFORM_BIT) {
 	struct gl_transform_attrib *attr;
 	attr = MALLOC_STRUCT(gl_transform_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Transform, sizeof(struct gl_transform_attrib));
-	newnode = new_attrib_node(GL_TRANSFORM_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_TRANSFORM_BIT, attr))
+	    goto oom;
     }
 
     if (mask & GL_VIEWPORT_BIT) {
 	struct gl_viewport_attrib *attr;
 	attr = MALLOC_STRUCT(gl_viewport_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Viewport, sizeof(struct gl_viewport_attrib));
-	newnode = new_attrib_node(GL_VIEWPORT_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_VIEWPORT_BIT, attr))
+	    goto oom;
     }
 
     /* GL_ARB_multisample */
     if (mask & GL_MULTISAMPLE_BIT_ARB) {
 	struct gl_multisample_attrib *attr;
 	attr = MALLOC_STRUCT(gl_multisample_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Multisample, sizeof(struct gl_multisample_attrib));
-	newnode = new_attrib_node(GL_MULTISAMPLE_BIT_ARB);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_MULTISAMPLE_BIT_ARB, attr))
+	    goto oom;
     }
 
-end:
     ctx->AttribStack[ctx->AttribStackDepth] = head;
     ctx->AttribStackDepth++;
+    return;
+
+oom:
+    free_attrib_list(ctx, head);
+    _mesa_error(ctx, GL_OUT_OF_MEMORY, "glPushAttrib");
 }
 
 
@@ -477,6 +542,14 @@ pop_enable_group(GLcontext *ctx, const struct gl_enable_attrib *enable)
 		    GL_POST_COLOR_MATRIX_COLOR_TABLE);
     TEST_AND_UPDATE(ctx->Polygon.CullFlag, enable->CullFace, GL_CULL_FACE);
     TEST_AND_UPDATE(ctx->Depth.Test, enable->DepthTest, GL_DEPTH_TEST);
+    if (ctx->Extensions.EXT_depth_bounds_test) {
+	TEST_AND_UPDATE(ctx->Depth.BoundsTest, enable->DepthBoundsTest,
+		       GL_DEPTH_BOUNDS_TEST_EXT);
+    }
+    if (ctx->Extensions.ARB_framebuffer_sRGB) {
+	TEST_AND_UPDATE(ctx->Color.sRGBEnabled, enable->sRGBEnabled,
+		       GL_FRAMEBUFFER_SRGB);
+    }
     TEST_AND_UPDATE(ctx->Color.DitherFlag, enable->Dither, GL_DITHER);
     TEST_AND_UPDATE(ctx->Pixel.Convolution1DEnabled, enable->Convolution1D,
 		    GL_CONVOLUTION_1D);
@@ -824,6 +897,14 @@ pop_texture_group(GLcontext *ctx, struct texture_state *texstate)
 		_mesa_TexParameterf(target, GL_SHADOW_AMBIENT_SGIX,
 				    obj->ShadowAmbient);
 	    }
+	    if (ctx->Extensions.ARB_shadow) {
+		_mesa_TexParameteri(target, GL_TEXTURE_COMPARE_MODE_ARB,
+				    obj->CompareMode);
+		_mesa_TexParameteri(target, GL_TEXTURE_COMPARE_FUNC_ARB,
+				    obj->CompareFunc);
+	    }
+	    if (ctx->Extensions.ARB_depth_texture)
+		_mesa_TexParameteri(target, GL_DEPTH_TEXTURE_MODE_ARB, obj->DepthMode);
 	}
 
 	/* remove saved references to the texture objects */
@@ -968,6 +1049,10 @@ _mesa_PopAttrib(void)
 		_mesa_ClearDepth(depth->Clear);
 		_mesa_set_enable(ctx, GL_DEPTH_TEST, depth->Test);
 		_mesa_DepthMask(depth->Mask);
+		if (ctx->Extensions.EXT_depth_bounds_test) {
+		    _mesa_set_enable(ctx, GL_DEPTH_BOUNDS_TEST_EXT, depth->BoundsTest);
+		    _mesa_DepthBoundsEXT(depth->BoundsMin, depth->BoundsMax);
+		}
 	    }
 	    break;
 	    case GL_ENABLE_BIT: {
@@ -1184,7 +1269,7 @@ _mesa_PopAttrib(void)
 
 		/* restore clip planes */
 		for (i = 0; i < MAX_CLIP_PLANES; i++) {
-		    const GLuint mask = 1 << 1;
+		    const GLuint mask = 1u << i;
 		    const GLfloat *eyePlane = xform->EyeUserPlane[i];
 		    COPY_4V(ctx->Transform.EyeUserPlane[i], eyePlane);
 		    if (xform->ClipPlanesEnabled & mask) {
@@ -1198,10 +1283,10 @@ _mesa_PopAttrib(void)
 
 		/* normalize/rescale */
 		if (xform->Normalize != ctx->Transform.Normalize)
-		    _mesa_set_enable(ctx, GL_NORMALIZE,ctx->Transform.Normalize);
+		    _mesa_set_enable(ctx, GL_NORMALIZE, xform->Normalize);
 		if (xform->RescaleNormals != ctx->Transform.RescaleNormals)
 		    _mesa_set_enable(ctx, GL_RESCALE_NORMAL_EXT,
-				     ctx->Transform.RescaleNormals);
+				     xform->RescaleNormals);
 	    }
 	    break;
 	    case GL_TEXTURE_BIT:
@@ -1246,28 +1331,46 @@ _mesa_PopAttrib(void)
  * counts when pushing/popping the GL_CLIENT_VERTEX_ARRAY_BIT attribute group.
  */
 static void
-adjust_buffer_object_ref_counts(struct gl_array_attrib *array, GLint step)
+adjust_buffer_object_ref_counts(GLcontext *ctx, struct gl_array_attrib *array,
+                                GLint step)
 {
     GLuint i;
-    array->ArrayObj->Vertex.BufferObj->RefCount += step;
-    array->ArrayObj->Normal.BufferObj->RefCount += step;
-    array->ArrayObj->Color.BufferObj->RefCount += step;
-    array->ArrayObj->SecondaryColor.BufferObj->RefCount += step;
-    array->ArrayObj->FogCoord.BufferObj->RefCount += step;
-    array->ArrayObj->Index.BufferObj->RefCount += step;
-    array->ArrayObj->EdgeFlag.BufferObj->RefCount += step;
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->Vertex.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->Normal.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->Color.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->SecondaryColor.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->FogCoord.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->Index.BufferObj, step);
+    _mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->EdgeFlag.BufferObj, step);
     for (i = 0; i < MAX_TEXTURE_COORD_UNITS; i++)
-	array->ArrayObj->TexCoord[i].BufferObj->RefCount += step;
+	_mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->TexCoord[i].BufferObj, step);
     for (i = 0; i < VERT_ATTRIB_MAX; i++)
-	array->ArrayObj->VertexAttrib[i].BufferObj->RefCount += step;
+	_mesa_adjust_buffer_object_refcount(ctx, array->ArrayObj->VertexAttrib[i].BufferObj, step);
 
-    array->ArrayBufferObj->RefCount += step;
-    array->ElementArrayBufferObj->RefCount += step;
 }
 
 
 #define GL_CLIENT_PACK_BIT (1<<20)
 #define GL_CLIENT_UNPACK_BIT (1<<21)
+
+
+/** Free an unpublished client attribute snapshot. */
+static void
+free_client_attrib_list(struct gl_attrib_node *head)
+{
+    while (head) {
+	struct gl_attrib_node *next = head->next;
+
+	if (head->kind == GL_CLIENT_VERTEX_ARRAY_BIT) {
+	    struct gl_array_attrib *array =
+		(struct gl_array_attrib *) head->data;
+	    free(array->ArrayObj);
+	}
+	free(head->data);
+	free(head);
+	head = next;
+    }
+}
 
 
 void GLAPIENTRY
@@ -1290,24 +1393,20 @@ _mesa_PushClientAttrib(GLbitfield mask)
 
     if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
 	struct gl_pixelstore_attrib *attr;
-#if FEATURE_EXT_pixel_buffer_object
-	ctx->Pack.BufferObj->RefCount++;
-	ctx->Unpack.BufferObj->RefCount++;
-#endif
 	/* packing attribs */
 	attr = MALLOC_STRUCT(gl_pixelstore_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Pack, sizeof(struct gl_pixelstore_attrib));
-	newnode = new_attrib_node(GL_CLIENT_PACK_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_CLIENT_PACK_BIT, attr))
+	    goto oom;
 	/* unpacking attribs */
 	attr = MALLOC_STRUCT(gl_pixelstore_attrib);
+	if (!attr)
+	    goto oom;
 	memcpy(attr, &ctx->Unpack, sizeof(struct gl_pixelstore_attrib));
-	newnode = new_attrib_node(GL_CLIENT_UNPACK_BIT);
-	newnode->data = attr;
-	newnode->next = head;
-	head = newnode;
+	if (!add_attrib_node(&head, GL_CLIENT_UNPACK_BIT, attr))
+	    goto oom;
     }
     if (mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
 	struct gl_array_attrib *attr;
@@ -1315,12 +1414,11 @@ _mesa_PushClientAttrib(GLbitfield mask)
 
 	attr = MALLOC_STRUCT(gl_array_attrib);
 	obj = MALLOC_STRUCT(gl_array_object);
-
-#if FEATURE_ARB_vertex_buffer_object
-	/* increment ref counts since we're copying pointers to these objects */
-	ctx->Array.ArrayBufferObj->RefCount++;
-	ctx->Array.ElementArrayBufferObj->RefCount++;
-#endif
+	if (!attr || !obj) {
+	    free(attr);
+	    free(obj);
+	    goto oom;
+	}
 
 	memcpy(attr, &ctx->Array, sizeof(struct gl_array_attrib));
 	memcpy(obj, ctx->Array.ArrayObj, sizeof(struct gl_array_object));
@@ -1328,15 +1426,40 @@ _mesa_PushClientAttrib(GLbitfield mask)
 	attr->ArrayObj = obj;
 
 	newnode = new_attrib_node(GL_CLIENT_VERTEX_ARRAY_BIT);
+	if (!newnode) {
+	    free(obj);
+	    free(attr);
+	    goto oom;
+	}
 	newnode->data = attr;
 	newnode->next = head;
 	head = newnode;
-	/* bump reference counts on buffer objects */
-	adjust_buffer_object_ref_counts(&ctx->Array, 1);
     }
+
+
+#if FEATURE_EXT_pixel_buffer_object
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+	_mesa_adjust_buffer_object_refcount(ctx, ctx->Pack.BufferObj, 1);
+	_mesa_adjust_buffer_object_refcount(ctx, ctx->Unpack.BufferObj, 1);
+    }
+#endif
+#if FEATURE_ARB_vertex_buffer_object
+    if (mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
+	/* Keep copied buffer pointers alive while the snapshot is published. */
+        _mesa_adjust_buffer_object_refcount(ctx, ctx->Array.ArrayBufferObj, 1);
+        _mesa_adjust_buffer_object_refcount(ctx, ctx->Array.ElementArrayBufferObj, 1);
+    }
+#endif
+    if (mask & GL_CLIENT_VERTEX_ARRAY_BIT)
+	adjust_buffer_object_ref_counts(ctx, &ctx->Array, 1);
 
     ctx->ClientAttribStack[ctx->ClientAttribStackDepth] = head;
     ctx->ClientAttribStackDepth++;
+    return;
+
+oom:
+    free_client_attrib_list(head);
+    _mesa_error(ctx, GL_OUT_OF_MEMORY, "glPushClientAttrib");
 }
 
 
@@ -1362,11 +1485,7 @@ _mesa_PopClientAttrib(void)
 	switch (attr->kind) {
 	    case GL_CLIENT_PACK_BIT:
 #if FEATURE_EXT_pixel_buffer_object
-		ctx->Pack.BufferObj->RefCount--;
-		if (ctx->Pack.BufferObj->RefCount <= 0) {
-		    _mesa_remove_buffer_object(ctx, ctx->Pack.BufferObj);
-		    (*ctx->Driver.DeleteBuffer)(ctx, ctx->Pack.BufferObj);
-		}
+		_mesa_unbind_buffer_object(ctx, ctx->Pack.BufferObj);
 #endif
 		memcpy(&ctx->Pack, attr->data,
 		       sizeof(struct gl_pixelstore_attrib));
@@ -1374,11 +1493,7 @@ _mesa_PopClientAttrib(void)
 		break;
 	    case GL_CLIENT_UNPACK_BIT:
 #if FEATURE_EXT_pixel_buffer_object
-		ctx->Unpack.BufferObj->RefCount--;
-		if (ctx->Unpack.BufferObj->RefCount <= 0) {
-		    _mesa_remove_buffer_object(ctx, ctx->Unpack.BufferObj);
-		    (*ctx->Driver.DeleteBuffer)(ctx, ctx->Unpack.BufferObj);
-		}
+		_mesa_unbind_buffer_object(ctx, ctx->Unpack.BufferObj);
 #endif
 		memcpy(&ctx->Unpack, attr->data,
 		       sizeof(struct gl_pixelstore_attrib));
@@ -1388,19 +1503,25 @@ _mesa_PopClientAttrib(void)
 		struct gl_array_attrib * data =
 		    (struct gl_array_attrib *) attr->data;
 
-		adjust_buffer_object_ref_counts(&ctx->Array, -1);
-
 		ctx->Array.ActiveTexture = data->ActiveTexture;
 		ctx->Array.LockFirst = data->LockFirst;
 		ctx->Array.LockCount = data->LockCount;
 
 		_mesa_BindVertexArrayAPPLE(data->ArrayObj->Name);
+                /* Release the array state we are about to overwrite. */
+                adjust_buffer_object_ref_counts(ctx, &ctx->Array, -1);
 
 #if FEATURE_ARB_vertex_buffer_object
-		_mesa_BindBufferARB(GL_ARRAY_BUFFER_ARB,
-				    data->ArrayBufferObj->Name);
-		_mesa_BindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB,
-				    data->ElementArrayBufferObj->Name);
+                _mesa_unbind_buffer_object(ctx, ctx->Array.ArrayBufferObj);
+                _mesa_unbind_buffer_object(ctx, ctx->Array.ElementArrayBufferObj);
+                ctx->Array.ArrayBufferObj = data->ArrayBufferObj;
+                ctx->Array.ElementArrayBufferObj = data->ElementArrayBufferObj;
+                if (ctx->Driver.BindBuffer) {
+                    ctx->Driver.BindBuffer(ctx, GL_ARRAY_BUFFER_ARB,
+                                           ctx->Array.ArrayBufferObj);
+                    ctx->Driver.BindBuffer(ctx, GL_ELEMENT_ARRAY_BUFFER_ARB,
+                                           ctx->Array.ElementArrayBufferObj);
+                }
 #endif
 
 		memcpy(ctx->Array.ArrayObj, data->ArrayObj,
@@ -1432,6 +1553,26 @@ _mesa_PopClientAttrib(void)
 void
 _mesa_free_attrib_data(GLcontext *ctx)
 {
+    while (ctx->ClientAttribStackDepth > 0) {
+        struct gl_attrib_node *head, *node;
+        head = ctx->ClientAttribStack[--ctx->ClientAttribStackDepth];
+        ctx->ClientAttribStack[ctx->ClientAttribStackDepth] = NULL;
+        for (node = head; node; node = node->next) {
+            if (node->kind == GL_CLIENT_VERTEX_ARRAY_BIT) {
+                struct gl_array_attrib *array =
+                    (struct gl_array_attrib *) node->data;
+                adjust_buffer_object_ref_counts(ctx, array, -1);
+                _mesa_unbind_buffer_object(ctx, array->ArrayBufferObj);
+                _mesa_unbind_buffer_object(ctx, array->ElementArrayBufferObj);
+            } else if (node->kind == GL_CLIENT_PACK_BIT ||
+                       node->kind == GL_CLIENT_UNPACK_BIT) {
+                struct gl_pixelstore_attrib *store =
+                    (struct gl_pixelstore_attrib *) node->data;
+                _mesa_unbind_buffer_object(ctx, store->BufferObj);
+            }
+        }
+        free_client_attrib_list(head);
+    }
     while (ctx->AttribStackDepth > 0) {
 	struct gl_attrib_node *attr, *next;
 
@@ -1441,15 +1582,8 @@ _mesa_free_attrib_data(GLcontext *ctx)
 	while (attr) {
 	    if (attr->kind == GL_TEXTURE_BIT) {
 		struct texture_state *texstate = (struct texture_state*)attr->data;
-		GLuint u;
 		/* clear references to the saved texture objects */
-		for (u = 0; u < ctx->Const.MaxTextureUnits; u++) {
-		    _mesa_reference_texobj(&texstate->SavedRef1D[u], NULL);
-		    _mesa_reference_texobj(&texstate->SavedRef2D[u], NULL);
-		    _mesa_reference_texobj(&texstate->SavedRef3D[u], NULL);
-		    _mesa_reference_texobj(&texstate->SavedRefCube[u], NULL);
-		    _mesa_reference_texobj(&texstate->SavedRefRect[u], NULL);
-		}
+		release_texture_state_refs(ctx, texstate);
 	    } else {
 		/* any other chunks of state that requires special handling? */
 	    }

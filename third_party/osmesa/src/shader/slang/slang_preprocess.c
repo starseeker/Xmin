@@ -205,7 +205,7 @@ execute_expression(slang_string *output, const byte *code, GLuint *pi, GLint *re
 	    case OP_PUSHINT:
 		i++;
 		PUSH(atoi((const char *)(&code[i])));
-		i += strlen((const char *)(&code[i])) + 1;
+		i += (GLuint)strlen((const char *)(&code[i])) + 1;
 		break;
 	    case OP_LOGICALOR:
 		BINARY(||);
@@ -629,9 +629,9 @@ expand_symbol(expand_state *e, pp_symbol *symbol)
 	e->input++;
 	SKIP_WHITE(e->input);
 
-	/* Parse macro actual parameters. This can be anything, separated by a colon.
-	 * TODO: What about nested/grouped parameters by parenthesis? */
+	/* Commas inside nested parentheses belong to the argument. */
 	for (i = 0; i < symbol->parameters.count; i++) {
+	    GLuint nested = 0;
 	    if (*e->input == ')') {
 		slang_info_log_error(e->state->elog, "preprocess error: unexpected ')'.");
 		return GL_FALSE;
@@ -639,8 +639,15 @@ expand_symbol(expand_state *e, pp_symbol *symbol)
 
 	    /* Eat all characters up to the comma or closing parentheses. */
 	    pp_symbol_reset(&symbol->parameters.symbols[i]);
-	    while (!IS_NULL(*e->input) && *e->input != ',' && *e->input != ')')
+	    while (!IS_NULL(*e->input)) {
+		if (nested == 0 && (*e->input == ',' || *e->input == ')'))
+		    break;
+		if (*e->input == '(')
+		    nested++;
+		else if (*e->input == ')')
+		    nested--;
 		slang_string_pushc(&symbol->parameters.symbols[i].replacement, *e->input++);
+	    }
 
 	    /* If it was not the last paremeter, skip the comma. Otherwise, skip the
 	     * closing parentheses. */
@@ -755,7 +762,7 @@ parse_if(slang_string *output, const byte *prod, GLuint *pi, GLint *result, pp_s
     GLuint len;
 
     text = (const char *)(&prod[*pi]);
-    len = strlen(text);
+    len = (GLuint)strlen(text);
 
     if (state->cond.top->effective) {
 	slang_string expr;
@@ -882,7 +889,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 
 		    /* Parse macro name. */
 		    id = (const char *)(&prod[i]);
-		    idlen = strlen(id);
+		    idlen = (GLuint)strlen(id);
 		    if (state.cond.top->effective) {
 			pp_annotate(output, "// #define %s(", id);
 
@@ -905,7 +912,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 			    pp_symbol *param;
 
 			    id = (const char *)(&prod[i]);
-			    idlen = strlen(id);
+			    idlen = (GLuint)strlen(id);
 			    pp_annotate(output, "%s, ", id);
 			    param = pp_symbols_push(&symbol->parameters);
 			    if (param == NULL)
@@ -917,7 +924,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 
 		    /* Parse macro replacement. */
 		    id = (const char *)(&prod[i]);
-		    idlen = strlen(id);
+		    idlen = (GLuint)strlen(id);
 		    if (state.cond.top->effective) {
 			pp_annotate(output, ") %s", id);
 			slang_string_pushs(&symbol->replacement, id, idlen);
@@ -928,7 +935,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 
 		case TOKEN_UNDEF:
 		    id = (const char *)(&prod[i]);
-		    i += strlen(id) + 1;
+		    i += (GLuint)strlen(id) + 1;
 		    if (state.cond.top->effective) {
 			pp_symbol *symbol;
 
@@ -1017,7 +1024,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 		case TOKEN_EXTENSION:
 		    /* Parse the extension name. */
 		    id = (const char *)(&prod[i]);
-		    i += strlen(id) + 1;
+		    i += (GLuint)strlen(id) + 1;
 		    if (state.cond.top->effective)
 			pp_annotate(output, "// #extension %s: ", id);
 
@@ -1078,7 +1085,7 @@ preprocess_source(slang_string *output, const char *source, grammar pid, grammar
 
 		case TOKEN_LINE:
 		    id = (const char *)(&prod[i]);
-		    i += strlen(id) + 1;
+		    i += (GLuint)strlen(id) + 1;
 
 		    if (state.cond.top->effective) {
 			slang_string buffer;

@@ -45,6 +45,14 @@
 #include "prog_print.h"
 #include "slang_library_noise.h"
 
+#if defined(__SSE2__) || defined(_M_X64) || \
+    (defined(_MSC_VER) && defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define MESA_FAST_PROGRAM_SIMD 1
+#else
+#define MESA_FAST_PROGRAM_SIMD 0
+#endif
+
 
 /* debug predicate */
 #define DEBUG_PROG 0
@@ -58,8 +66,6 @@
 
 static const GLfloat ZeroVec[4] = { 0.0F, 0.0F, 0.0F, 0.0F };
 
-
-
 /**
  * Return a pointer to the 4-element float vector specified by the given
  * source register.
@@ -69,22 +75,33 @@ get_register_pointer(const struct prog_src_register *source,
 		     const struct gl_program_machine *machine)
 {
     if (source->RelAddr) {
-	const GLint reg = source->Index + machine->AddressReg[0][0];
-	if (source->File == PROGRAM_ENV_PARAM)
-	    if (reg < 0 || reg >= MAX_PROGRAM_ENV_PARAMS)
-		return ZeroVec;
-	    else
-		return machine->EnvParams[reg];
-	else {
-	    const struct gl_program_parameter_list *params;
-	    ASSERT(source->File == PROGRAM_LOCAL_PARAM ||
-		   source->File == PROGRAM_STATE_VAR);
-	    params = machine->CurProgram->Parameters;
-	    if (reg < 0 || (GLuint)reg >= params->NumParameters)
-		return ZeroVec;
-	    else
-		return params->ParameterValues[reg];
-	}
+        const int64_t reg = (int64_t) source->Index + machine->AddressReg[0][0];
+        if (reg < 0) return ZeroVec;
+        switch (source->File) {
+        case PROGRAM_TEMPORARY:
+            return reg < MAX_PROGRAM_TEMPS ? machine->Temporaries[reg] : ZeroVec;
+        case PROGRAM_INPUT:
+            if (machine->CurProgram->Target == GL_VERTEX_PROGRAM_ARB)
+                return reg < VERT_ATTRIB_MAX ? machine->VertAttribs[reg] : ZeroVec;
+            return reg < FRAG_ATTRIB_MAX && machine->Attribs[reg]
+                ? machine->Attribs[reg][machine->CurElement] : ZeroVec;
+        case PROGRAM_OUTPUT:
+            return reg < MAX_PROGRAM_OUTPUTS ? machine->Outputs[reg] : ZeroVec;
+        case PROGRAM_LOCAL_PARAM:
+            return reg < MAX_PROGRAM_LOCAL_PARAMS
+                ? machine->CurProgram->LocalParams[reg] : ZeroVec;
+        case PROGRAM_ENV_PARAM:
+            return reg < MAX_PROGRAM_ENV_PARAMS ? machine->EnvParams[reg] : ZeroVec;
+        case PROGRAM_STATE_VAR:
+        case PROGRAM_CONSTANT:
+        case PROGRAM_UNIFORM:
+        case PROGRAM_NAMED_PARAM: {
+            const struct gl_program_parameter_list *params = machine->CurProgram->Parameters;
+            return params && reg < params->NumParameters ? params->ParameterValues[reg] : ZeroVec;
+        }
+        default:
+            return ZeroVec;
+        }
     }
 
     switch (source->File) {
@@ -192,18 +209,28 @@ fetch_vector4_deriv(GLcontext * ctx,
 	const GLint col = machine->CurElement;
 	const GLfloat w = machine->Attribs[FRAG_ATTRIB_WPOS][col][3];
 	const GLfloat invQ = 1.0f / w;
+	const GLfloat dwdx = machine->DerivX[FRAG_ATTRIB_WPOS][3];
+	const GLfloat dwdy = machine->DerivY[FRAG_ATTRIB_WPOS][3];
 	GLfloat deriv[4];
 
 	if (xOrY == 'X') {
-	    deriv[0] = machine->DerivX[source->Index][0] * invQ;
-	    deriv[1] = machine->DerivX[source->Index][1] * invQ;
-	    deriv[2] = machine->DerivX[source->Index][2] * invQ;
-	    deriv[3] = machine->DerivX[source->Index][3] * invQ;
+	    deriv[0] = (machine->DerivX[source->Index][0] -
+			machine->Attribs[source->Index][col][0] * dwdx) * invQ;
+	    deriv[1] = (machine->DerivX[source->Index][1] -
+			machine->Attribs[source->Index][col][1] * dwdx) * invQ;
+	    deriv[2] = (machine->DerivX[source->Index][2] -
+			machine->Attribs[source->Index][col][2] * dwdx) * invQ;
+	    deriv[3] = (machine->DerivX[source->Index][3] -
+			machine->Attribs[source->Index][col][3] * dwdx) * invQ;
 	} else {
-	    deriv[0] = machine->DerivY[source->Index][0] * invQ;
-	    deriv[1] = machine->DerivY[source->Index][1] * invQ;
-	    deriv[2] = machine->DerivY[source->Index][2] * invQ;
-	    deriv[3] = machine->DerivY[source->Index][3] * invQ;
+	    deriv[0] = (machine->DerivY[source->Index][0] -
+			machine->Attribs[source->Index][col][0] * dwdy) * invQ;
+	    deriv[1] = (machine->DerivY[source->Index][1] -
+			machine->Attribs[source->Index][col][1] * dwdy) * invQ;
+	    deriv[2] = (machine->DerivY[source->Index][2] -
+			machine->Attribs[source->Index][col][2] * dwdy) * invQ;
+	    deriv[3] = (machine->DerivY[source->Index][3] -
+			machine->Attribs[source->Index][col][3] * dwdy) * invQ;
 	}
 
 	result[0] = deriv[GET_SWZ(source->Swizzle, 0)];
@@ -273,7 +300,7 @@ fetch_texel(GLcontext *ctx,
      */
     if (machine->NumDeriv > 0 &&
 	inst->SrcReg[0].File == PROGRAM_INPUT &&
-	inst->SrcReg[0].Index == FRAG_ATTRIB_TEX0 + inst->TexSrcUnit) {
+	inst->SrcReg[0].Index == FRAG_ATTRIB_TEX0 + (GLint)inst->TexSrcUnit) {
 	/* simple texture fetch for which we should have derivatives */
 	GLuint attr = inst->SrcReg[0].Index;
 	machine->FetchTexelDeriv(ctx, texcoord,
@@ -454,6 +481,1860 @@ store_vector4(const struct prog_instruction *inst,
     }
 }
 
+/*
+ * The general interpreter above accepts the full ARB/NV/GLSL program model.
+ * Software vertex shaders spend most of their time repeatedly resolving that
+ * model's register files, however.  Straight-line GLSL emitted by slang is a
+ * much smaller problem: resolve its source and destination registers once per
+ * TNL batch, then retain only swizzles and write masks in the hot loop.
+ */
+struct gl_fast_source {
+    const GLfloat *value;
+    const struct prog_src_register *original;
+    GLubyte component[4];
+    GLubyte modifiers;
+    GLubyte file;
+    GLubyte dynamic;
+    GLint index;
+};
+
+struct gl_fast_instruction {
+    gl_inst_opcode opcode;
+    struct gl_fast_source source[3];
+    GLfloat *destination;
+    GLuint writeMask;
+    GLubyte destinationFile;
+    GLint destinationIndex;
+    GLuint condUpdate;
+    GLuint condMask;
+    GLuint condSwizzle;
+    GLuint branchTarget;
+};
+
+struct gl_program_fast {
+    struct gl_fast_instruction *instructions;
+    struct gl_program_machine *machine;
+    GLuint count;
+    GLboolean batchSupported;
+    GLboolean fragmentSimdSupported;
+    GLbitfield fragmentInputMask;
+};
+
+static GLboolean
+fast_opcode_supported(gl_inst_opcode opcode)
+{
+    switch (opcode) {
+	case OPCODE_ABS:
+	case OPCODE_ADD:
+	case OPCODE_ARL:
+	case OPCODE_BGNLOOP:
+	case OPCODE_BGNSUB:
+	case OPCODE_BRK:
+	case OPCODE_CAL:
+	case OPCODE_DDX:
+	case OPCODE_DDY:
+	case OPCODE_DP3:
+	case OPCODE_DP4:
+	case OPCODE_ELSE:
+	case OPCODE_END:
+	case OPCODE_ENDIF:
+	case OPCODE_ENDLOOP:
+	case OPCODE_ENDSUB:
+	case OPCODE_FLR:
+	case OPCODE_FRC:
+	case OPCODE_IF:
+	case OPCODE_INT:
+	case OPCODE_MAD:
+	case OPCODE_MAX:
+	case OPCODE_MIN:
+	case OPCODE_MOV:
+	case OPCODE_MUL:
+	case OPCODE_NOP:
+	case OPCODE_RCP:
+	case OPCODE_RET:
+	case OPCODE_RSQ:
+	case OPCODE_SEQ:
+	case OPCODE_SGE:
+	case OPCODE_SGT:
+	case OPCODE_SLT:
+	case OPCODE_SNE:
+	case OPCODE_SUB:
+	case OPCODE_XPD:
+	    return GL_TRUE;
+	default:
+	    return GL_FALSE;
+    }
+}
+
+/* Control flow and condition-code updates are invocation-local and therefore
+ * cannot share one lockstep program counter.  Straight-line arithmetic is the
+ * common generated GLSL vertex-shader case and is safe to execute four
+ * vertices at a time. */
+static GLboolean
+fast_batch_opcode_supported(gl_inst_opcode opcode)
+{
+    switch (opcode) {
+	case OPCODE_ABS:
+	case OPCODE_ADD:
+	case OPCODE_DP3:
+	case OPCODE_DP4:
+	case OPCODE_END:
+	case OPCODE_FLR:
+	case OPCODE_FRC:
+	case OPCODE_MAD:
+	case OPCODE_MAX:
+	case OPCODE_MIN:
+	case OPCODE_MOV:
+	case OPCODE_MUL:
+	case OPCODE_NOP:
+	case OPCODE_RCP:
+	case OPCODE_SEQ:
+	case OPCODE_SGE:
+	case OPCODE_SLT:
+	case OPCODE_SNE:
+	case OPCODE_SUB:
+	    return GL_TRUE;
+	default:
+	    return GL_FALSE;
+    }
+}
+
+/* This is deliberately a smaller language than the scalar fast VM.  SIMD
+ * eligibility is established once, when the program is resolved, instead of
+ * rediscovering it in every span.  The generated Obol directional-light
+ * shaders fit this straight-line arithmetic subset; programs with texture
+ * access, loops, calls, kills, or lane-dependent control flow retain the
+ * complete scalar interpreter. */
+static GLboolean
+fast_fragment_simd_opcode_supported(gl_inst_opcode opcode)
+{
+    switch (opcode) {
+	case OPCODE_ABS:
+	case OPCODE_ADD:
+	case OPCODE_DDX:
+	case OPCODE_DDY:
+	case OPCODE_DP3:
+	case OPCODE_DP4:
+	case OPCODE_ELSE:
+	case OPCODE_END:
+	case OPCODE_ENDIF:
+	case OPCODE_IF:
+	case OPCODE_MAD:
+	case OPCODE_MAX:
+	case OPCODE_MIN:
+	case OPCODE_MOV:
+	case OPCODE_MUL:
+	case OPCODE_NOP:
+	case OPCODE_RCP:
+	case OPCODE_RSQ:
+	case OPCODE_SEQ:
+	case OPCODE_SGE:
+	case OPCODE_SGT:
+	case OPCODE_SLT:
+	case OPCODE_SNE:
+	case OPCODE_SUB:
+	case OPCODE_XPD:
+	    return GL_TRUE;
+	default:
+	    return GL_FALSE;
+    }
+}
+
+static GLboolean
+fast_opcode_writes_result(gl_inst_opcode opcode)
+{
+    switch (opcode) {
+	case OPCODE_BGNSUB:
+	case OPCODE_ARL:
+	case OPCODE_BGNLOOP:
+	case OPCODE_BRK:
+	case OPCODE_CAL:
+	case OPCODE_ELSE:
+	case OPCODE_END:
+	case OPCODE_ENDIF:
+	case OPCODE_ENDLOOP:
+	case OPCODE_ENDSUB:
+	case OPCODE_IF:
+	case OPCODE_NOP:
+	case OPCODE_RET:
+	    return GL_FALSE;
+	default:
+	    return GL_TRUE;
+    }
+}
+
+static GLboolean
+fast_opcode_has_branch_target(gl_inst_opcode opcode)
+{
+    return opcode == OPCODE_CAL ||
+	opcode == OPCODE_BRK ||
+	opcode == OPCODE_ELSE ||
+	opcode == OPCODE_ENDLOOP ||
+	opcode == OPCODE_IF;
+}
+
+static GLfloat *
+fast_destination_pointer(const struct prog_dst_register *destination,
+			 struct gl_program_machine *machine)
+{
+    switch (destination->File) {
+	case PROGRAM_TEMPORARY:
+	    return machine->Temporaries[destination->Index];
+	case PROGRAM_OUTPUT:
+	    return machine->Outputs[destination->Index];
+	default:
+	    return NULL;
+    }
+}
+
+struct gl_program_fast *
+_mesa_create_fast_program(GLcontext *ctx,
+			  const struct gl_program *program,
+			  struct gl_program_machine *machine)
+{
+    struct gl_program_fast *fast;
+    GLuint i;
+
+    (void) ctx;
+    if (!program || !machine || !program->NumInstructions)
+	return NULL;
+    {
+	const char *disable = getenv("OSMESA_DISABLE_FAST_PROGRAM_VM");
+	if (disable && disable[0] != '\0' && disable[0] != '0')
+	    return NULL;
+	disable = getenv(
+	    program->Target == GL_VERTEX_PROGRAM_ARB ?
+	    "OSMESA_DISABLE_FAST_VERTEX_VM" :
+	    "OSMESA_DISABLE_FAST_FRAGMENT_VM");
+	if (disable && disable[0] != '\0' && disable[0] != '0')
+	    return NULL;
+    }
+
+    fast = (struct gl_program_fast *) calloc(1, sizeof(*fast));
+    if (!fast)
+	return NULL;
+    fast->instructions = (struct gl_fast_instruction *)
+	calloc(program->NumInstructions, sizeof(*fast->instructions));
+    if (!fast->instructions) {
+	free(fast);
+	return NULL;
+    }
+    fast->count = program->NumInstructions;
+    fast->machine = machine;
+    /* NV vertex programs define invocation register initialization
+     * differently.  Keep them on the scalar VM; GLSL and ARB vertex
+     * programs use the ARB target and are safe candidates for lockstep
+     * execution. */
+    fast->batchSupported = program->Target == GL_VERTEX_PROGRAM_ARB;
+    fast->fragmentSimdSupported =
+	MESA_FAST_PROGRAM_SIMD &&
+	program->Target == GL_FRAGMENT_PROGRAM_ARB;
+    {
+	const char *disable = getenv("OSMESA_DISABLE_FAST_VERTEX_BATCH");
+	if (disable && disable[0] != '\0' && disable[0] != '0')
+	    fast->batchSupported = GL_FALSE;
+	disable = getenv("OSMESA_DISABLE_FAST_FRAGMENT_SIMD");
+	if (disable && disable[0] != '\0' && disable[0] != '0')
+	    fast->fragmentSimdSupported = GL_FALSE;
+    }
+
+    machine->CurProgram = program;
+    machine->EnvParams = program->Target == GL_VERTEX_PROGRAM_ARB ?
+	ctx->VertexProgram.Parameters : ctx->FragmentProgram.Parameters;
+    for (i = 0; i < program->NumInstructions; ++i) {
+	const struct prog_instruction *instruction = program->Instructions + i;
+	struct gl_fast_instruction *out = fast->instructions + i;
+	const GLuint sourceCount =
+	    _mesa_num_inst_src_regs(instruction->Opcode);
+	GLuint source;
+
+	if (!fast_opcode_supported(instruction->Opcode) ||
+	    instruction->SaturateMode != SATURATE_OFF ||
+	    (instruction->Opcode == OPCODE_IF &&
+	     instruction->SrcReg[0].File != PROGRAM_UNDEFINED) ||
+	    (fast_opcode_has_branch_target(instruction->Opcode) &&
+	     (instruction->BranchTarget < 0 ||
+	      (GLuint) instruction->BranchTarget >=
+	      program->NumInstructions)) ||
+	    (fast_opcode_writes_result(instruction->Opcode) &&
+	     instruction->DstReg.CondMask != COND_TR))
+	    goto unsupported;
+
+	out->opcode = instruction->Opcode;
+	if (!fast_batch_opcode_supported(instruction->Opcode) ||
+	    instruction->CondUpdate)
+	    fast->batchSupported = GL_FALSE;
+	if (!fast_fragment_simd_opcode_supported(instruction->Opcode))
+	    fast->fragmentSimdSupported = GL_FALSE;
+	out->destinationFile = instruction->DstReg.File;
+	out->destinationIndex = instruction->DstReg.Index;
+	out->condUpdate = instruction->CondUpdate;
+	out->condMask = instruction->DstReg.CondMask;
+	out->condSwizzle = instruction->DstReg.CondSwizzle;
+	out->branchTarget = instruction->BranchTarget;
+	if (fast_opcode_writes_result(instruction->Opcode)) {
+	    out->destination =
+		fast_destination_pointer(&instruction->DstReg, machine);
+	    if (!out->destination)
+		goto unsupported;
+	    out->writeMask = instruction->DstReg.WriteMask;
+	}
+	for (source = 0; source < sourceCount; ++source) {
+	    const struct prog_src_register *input =
+		instruction->SrcReg + source;
+	    struct gl_fast_source *resolved = out->source + source;
+	    resolved->original = input;
+	    resolved->file = input->File;
+	    resolved->index = input->Index;
+	    resolved->dynamic = input->RelAddr ||
+		(input->File == PROGRAM_INPUT &&
+		 program->Target != GL_VERTEX_PROGRAM_ARB);
+	    resolved->value = resolved->dynamic ?
+		NULL : get_register_pointer(input, machine);
+	    if (!resolved->dynamic && !resolved->value)
+		goto unsupported;
+	    if (resolved->dynamic)
+		fast->batchSupported = GL_FALSE;
+	    if (fast->fragmentSimdSupported) {
+		if (input->RelAddr)
+		    fast->fragmentSimdSupported = GL_FALSE;
+		else if (input->File == PROGRAM_INPUT) {
+		    if (input->Index < 0 ||
+			input->Index >= FRAG_ATTRIB_MAX)
+			fast->fragmentSimdSupported = GL_FALSE;
+		    else
+			fast->fragmentInputMask |= 1u << input->Index;
+		} else if (input->File != PROGRAM_TEMPORARY &&
+			   input->File != PROGRAM_OUTPUT &&
+			   input->File != PROGRAM_LOCAL_PARAM &&
+			   input->File != PROGRAM_ENV_PARAM &&
+			   input->File != PROGRAM_STATE_VAR &&
+			   input->File != PROGRAM_CONSTANT &&
+			   input->File != PROGRAM_UNIFORM &&
+			   input->File != PROGRAM_NAMED_PARAM) {
+		    fast->fragmentSimdSupported = GL_FALSE;
+		}
+	    }
+	    resolved->component[0] =
+		(GLubyte) GET_SWZ(input->Swizzle, 0);
+	    resolved->component[1] =
+		(GLubyte) GET_SWZ(input->Swizzle, 1);
+	    resolved->component[2] =
+		(GLubyte) GET_SWZ(input->Swizzle, 2);
+	    resolved->component[3] =
+		(GLubyte) GET_SWZ(input->Swizzle, 3);
+	    resolved->modifiers =
+		(input->NegateBase ? 1u : 0u) |
+		(input->Abs ? 2u : 0u) |
+		(input->NegateAbs ? 4u : 0u);
+	}
+	if (fast->fragmentSimdSupported &&
+	    (instruction->Opcode == OPCODE_DDX ||
+	     instruction->Opcode == OPCODE_DDY)) {
+	    const struct prog_src_register *input = instruction->SrcReg;
+	    if (input->File != PROGRAM_INPUT || input->RelAddr ||
+		input->Index < 0 || input->Index >= FRAG_ATTRIB_MAX) {
+		fast->fragmentSimdSupported = GL_FALSE;
+	    } else {
+		fast->fragmentInputMask |= 1u << FRAG_ATTRIB_WPOS;
+	    }
+	}
+    }
+    return fast;
+
+unsupported:
+    _mesa_destroy_fast_program(fast);
+    return NULL;
+}
+
+void
+_mesa_destroy_fast_program(struct gl_program_fast *program)
+{
+    if (!program)
+	return;
+    free(program->instructions);
+    free(program);
+}
+
+static INLINE void
+fast_fetch_vector4(const struct gl_fast_source *source,
+		   const struct gl_program_machine *machine,
+		   GLfloat result[4])
+{
+    const GLfloat *value = source->dynamic ?
+	get_register_pointer(source->original, machine) : source->value;
+    const GLuint modifiers = source->modifiers;
+
+    result[0] = value[source->component[0]];
+    result[1] = value[source->component[1]];
+    result[2] = value[source->component[2]];
+    result[3] = value[source->component[3]];
+    if (!modifiers)
+	return;
+    if (modifiers & 1u) {
+	result[0] = -result[0];
+	result[1] = -result[1];
+	result[2] = -result[2];
+	result[3] = -result[3];
+    }
+    if (modifiers & 2u) {
+	result[0] = FABSF(result[0]);
+	result[1] = FABSF(result[1]);
+	result[2] = FABSF(result[2]);
+	result[3] = FABSF(result[3]);
+    }
+    if (modifiers & 4u) {
+	result[0] = -result[0];
+	result[1] = -result[1];
+	result[2] = -result[2];
+	result[3] = -result[3];
+    }
+}
+
+static INLINE GLfloat
+fast_fetch_vector1(const struct gl_fast_source *source,
+		   const struct gl_program_machine *machine)
+{
+    const GLfloat *value = source->dynamic ?
+	get_register_pointer(source->original, machine) : source->value;
+    GLfloat result = value[source->component[0]];
+    const GLuint modifiers = source->modifiers;
+    if (modifiers & 1u)
+	result = -result;
+    if (modifiers & 2u)
+	result = FABSF(result);
+    if (modifiers & 4u)
+	result = -result;
+    return result;
+}
+
+static INLINE void
+fast_store_vector4(const struct gl_fast_instruction *instruction,
+		   struct gl_program_machine *machine,
+		   const GLfloat value[4])
+{
+    GLfloat *destination = instruction->destination;
+    const GLuint mask = instruction->writeMask;
+    switch (mask) {
+	case WRITEMASK_XYZW:
+	    COPY_4V(destination, value);
+	    break;
+	case WRITEMASK_XYZ:
+	    COPY_3V(destination, value);
+	    break;
+	case WRITEMASK_X:
+	    destination[0] = value[0];
+	    break;
+	case WRITEMASK_Y:
+	    destination[1] = value[1];
+	    break;
+	case WRITEMASK_Z:
+	    destination[2] = value[2];
+	    break;
+	case WRITEMASK_W:
+	    destination[3] = value[3];
+	    break;
+	default:
+	    if (mask & WRITEMASK_X)
+		destination[0] = value[0];
+	    if (mask & WRITEMASK_Y)
+		destination[1] = value[1];
+	    if (mask & WRITEMASK_Z)
+		destination[2] = value[2];
+	    if (mask & WRITEMASK_W)
+		destination[3] = value[3];
+	    break;
+    }
+    if (instruction->condUpdate) {
+	if (mask & WRITEMASK_X)
+	    machine->CondCodes[0] = generate_cc(value[0]);
+	if (mask & WRITEMASK_Y)
+	    machine->CondCodes[1] = generate_cc(value[1]);
+	if (mask & WRITEMASK_Z)
+	    machine->CondCodes[2] = generate_cc(value[2]);
+	if (mask & WRITEMASK_W)
+	    machine->CondCodes[3] = generate_cc(value[3]);
+    }
+}
+
+static INLINE GLboolean
+fast_eval_condition(const struct gl_program_machine *machine,
+		    const struct gl_fast_instruction *instruction)
+{
+    const GLuint swizzle = instruction->condSwizzle;
+    const GLuint mask = instruction->condMask;
+
+    return test_cc(machine->CondCodes[GET_SWZ(swizzle, 0)], mask) ||
+	test_cc(machine->CondCodes[GET_SWZ(swizzle, 1)], mask) ||
+	test_cc(machine->CondCodes[GET_SWZ(swizzle, 2)], mask) ||
+	test_cc(machine->CondCodes[GET_SWZ(swizzle, 3)], mask);
+}
+
+GLboolean
+_mesa_execute_fast_program(const struct gl_program_fast *program)
+{
+    struct gl_program_machine *machine = program->machine;
+    GLuint pc;
+
+    for (pc = 0; pc < program->count; ++pc) {
+	const struct gl_fast_instruction *instruction =
+	    program->instructions + pc;
+	GLfloat a[4], b[4], c[4], result[4];
+
+	switch (instruction->opcode) {
+	    case OPCODE_ABS:
+		fast_fetch_vector4(instruction->source, machine, a);
+		result[0] = FABSF(a[0]);
+		result[1] = FABSF(a[1]);
+		result[2] = FABSF(a[2]);
+		result[3] = FABSF(a[3]);
+		break;
+	    case OPCODE_ADD:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = a[0] + b[0];
+		result[1] = a[1] + b[1];
+		result[2] = a[2] + b[2];
+		result[3] = a[3] + b[3];
+		break;
+	    case OPCODE_ARL:
+		fast_fetch_vector4(instruction->source, machine, a);
+		machine->AddressReg[0][0] = (GLint) FLOORF(a[0]);
+		continue;
+	    case OPCODE_BGNLOOP:
+	    case OPCODE_BGNSUB:
+	    case OPCODE_ENDIF:
+	    case OPCODE_ENDSUB:
+		continue;
+	    case OPCODE_BRK:
+		if (fast_eval_condition(machine, instruction))
+		    pc = instruction->branchTarget - 1;
+		continue;
+	    case OPCODE_CAL:
+		if (fast_eval_condition(machine, instruction)) {
+		    if (machine->StackDepth >= MAX_PROGRAM_CALL_DEPTH)
+			return GL_TRUE;
+		    machine->CallStack[machine->StackDepth++] = pc + 1;
+		    pc = instruction->branchTarget - 1;
+		}
+		continue;
+	    case OPCODE_DP3:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = result[1] = result[2] = result[3] = DOT3(a, b);
+		break;
+	    case OPCODE_DP4:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = result[1] = result[2] = result[3] = DOT4(a, b);
+		break;
+	    case OPCODE_DDX:
+		fetch_vector4_deriv(NULL, instruction->source->original,
+				   machine, 'X', result);
+		break;
+	    case OPCODE_DDY:
+		fetch_vector4_deriv(NULL, instruction->source->original,
+				   machine, 'Y', result);
+		break;
+	    case OPCODE_END:
+		return GL_TRUE;
+	    case OPCODE_ELSE:
+		pc = instruction->branchTarget - 1;
+		continue;
+	    case OPCODE_ENDLOOP:
+		pc = instruction->branchTarget - 1;
+		continue;
+	    case OPCODE_FLR:
+		fast_fetch_vector4(instruction->source, machine, a);
+		result[0] = FLOORF(a[0]);
+		result[1] = FLOORF(a[1]);
+		result[2] = FLOORF(a[2]);
+		result[3] = FLOORF(a[3]);
+		break;
+	    case OPCODE_FRC:
+		fast_fetch_vector4(instruction->source, machine, a);
+		result[0] = a[0] - FLOORF(a[0]);
+		result[1] = a[1] - FLOORF(a[1]);
+		result[2] = a[2] - FLOORF(a[2]);
+		result[3] = a[3] - FLOORF(a[3]);
+		break;
+	    case OPCODE_IF:
+		if (!fast_eval_condition(machine, instruction))
+		    pc = instruction->branchTarget - 1;
+		continue;
+	    case OPCODE_INT:
+		fast_fetch_vector4(instruction->source, machine, a);
+		result[0] = (GLfloat)(GLint) a[0];
+		result[1] = (GLfloat)(GLint) a[1];
+		result[2] = (GLfloat)(GLint) a[2];
+		result[3] = (GLfloat)(GLint) a[3];
+		break;
+	    case OPCODE_MAD:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		fast_fetch_vector4(instruction->source + 2, machine, c);
+		result[0] = a[0] * b[0] + c[0];
+		result[1] = a[1] * b[1] + c[1];
+		result[2] = a[2] * b[2] + c[2];
+		result[3] = a[3] * b[3] + c[3];
+		break;
+	    case OPCODE_MAX:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = MAX2(a[0], b[0]);
+		result[1] = MAX2(a[1], b[1]);
+		result[2] = MAX2(a[2], b[2]);
+		result[3] = MAX2(a[3], b[3]);
+		break;
+	    case OPCODE_MIN:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = MIN2(a[0], b[0]);
+		result[1] = MIN2(a[1], b[1]);
+		result[2] = MIN2(a[2], b[2]);
+		result[3] = MIN2(a[3], b[3]);
+		break;
+	    case OPCODE_MOV:
+		fast_fetch_vector4(instruction->source, machine, result);
+		break;
+	    case OPCODE_MUL:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = a[0] * b[0];
+		result[1] = a[1] * b[1];
+		result[2] = a[2] * b[2];
+		result[3] = a[3] * b[3];
+		break;
+	    case OPCODE_NOP:
+		continue;
+	    case OPCODE_RCP: {
+		const GLfloat reciprocal =
+		    1.0F / fast_fetch_vector1(instruction->source, machine);
+		result[0] = result[1] = result[2] = result[3] = reciprocal;
+		break;
+	    }
+	    case OPCODE_RET:
+		if (fast_eval_condition(machine, instruction)) {
+		    if (machine->StackDepth == 0)
+			return GL_TRUE;
+		    pc = machine->CallStack[--machine->StackDepth] - 1;
+		}
+		continue;
+	    case OPCODE_RSQ: {
+		const GLfloat value =
+		    FABSF(fast_fetch_vector1(instruction->source, machine));
+		const GLfloat reciprocal = INV_SQRTF(value);
+		result[0] = result[1] = result[2] = result[3] = reciprocal;
+		break;
+	    }
+	    case OPCODE_SEQ:
+	    case OPCODE_SGE:
+	    case OPCODE_SGT:
+	    case OPCODE_SLT:
+	    case OPCODE_SNE: {
+		GLuint component;
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		for (component = 0; component < 4; ++component) {
+		    switch (instruction->opcode) {
+			case OPCODE_SEQ:
+			    result[component] =
+				(a[component] == b[component]) ? 1.0F : 0.0F;
+			    break;
+			case OPCODE_SGE:
+			    result[component] =
+				(a[component] >= b[component]) ? 1.0F : 0.0F;
+			    break;
+			case OPCODE_SGT:
+			    result[component] =
+				(a[component] > b[component]) ? 1.0F : 0.0F;
+			    break;
+			case OPCODE_SLT:
+			    result[component] =
+				(a[component] < b[component]) ? 1.0F : 0.0F;
+			    break;
+			default:
+			    result[component] =
+				(a[component] != b[component]) ? 1.0F : 0.0F;
+			    break;
+		    }
+		}
+		break;
+	    }
+	    case OPCODE_SUB:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = a[0] - b[0];
+		result[1] = a[1] - b[1];
+		result[2] = a[2] - b[2];
+		result[3] = a[3] - b[3];
+		break;
+	    case OPCODE_XPD:
+		fast_fetch_vector4(instruction->source, machine, a);
+		fast_fetch_vector4(instruction->source + 1, machine, b);
+		result[0] = a[1] * b[2] - a[2] * b[1];
+		result[1] = a[2] * b[0] - a[0] * b[2];
+		result[2] = a[0] * b[1] - a[1] * b[0];
+		result[3] = 1.0F;
+		break;
+	    default:
+		return GL_FALSE;
+	}
+	fast_store_vector4(instruction, machine, result);
+    }
+    return GL_TRUE;
+}
+
+#if MESA_FAST_PROGRAM_SIMD
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FAST_FRAGMENT_SIMD_INLINE \
+    static __inline__ __attribute__((always_inline))
+#elif defined(_MSC_VER) || defined(__MSC__)
+#define FAST_FRAGMENT_SIMD_INLINE static __forceinline
+#else
+#define FAST_FRAGMENT_SIMD_INLINE static INLINE
+#endif
+
+/* Four fragments are held component-major: each host vector contains one
+ * shader component for four independently covered span columns.  This is a
+ * genuine SIMD executor, not four scalar interpreter invocations hidden
+ * behind a batching loop. */
+struct gl_fast_fragment_simd_machine {
+    __m128 inputs[FRAG_ATTRIB_MAX][4];
+    __m128 temporaries[MAX_PROGRAM_TEMPS][4];
+    __m128 outputs[MAX_PROGRAM_OUTPUTS][4];
+    __m128 conditionValues[4];
+    GLubyte temporaryValid[MAX_PROGRAM_TEMPS];
+    GLubyte outputValid[MAX_PROGRAM_OUTPUTS];
+};
+
+FAST_FRAGMENT_SIMD_INLINE __m128
+fast_fragment_simd_abs(__m128 value)
+{
+    return _mm_andnot_ps(_mm_set1_ps(-0.0F), value);
+}
+
+FAST_FRAGMENT_SIMD_INLINE __m128
+fast_fragment_simd_select(__m128 mask, __m128 ifTrue, __m128 ifFalse)
+{
+    return _mm_or_ps(_mm_and_ps(mask, ifTrue),
+		     _mm_andnot_ps(mask, ifFalse));
+}
+
+FAST_FRAGMENT_SIMD_INLINE void
+fast_fragment_simd_apply_modifiers(const struct gl_fast_source *source,
+				   __m128 value[4])
+{
+    const __m128 sign = _mm_set1_ps(-0.0F);
+    GLuint component;
+
+    if (source->modifiers & 1u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_xor_ps(value[component], sign);
+    }
+    if (source->modifiers & 2u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_andnot_ps(sign, value[component]);
+    }
+    if (source->modifiers & 4u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_xor_ps(value[component], sign);
+    }
+}
+
+FAST_FRAGMENT_SIMD_INLINE void
+fast_fragment_simd_fetch_vector4(
+    const struct gl_fast_source *source,
+    const struct gl_fast_fragment_simd_machine *state,
+    __m128 result[4])
+{
+    GLuint component;
+
+    switch (source->file) {
+	case PROGRAM_INPUT:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->inputs[source->index][source->component[component]];
+	    break;
+	case PROGRAM_TEMPORARY:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->temporaries[source->index]
+			[source->component[component]];
+	    break;
+	case PROGRAM_OUTPUT:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->outputs[source->index][source->component[component]];
+	    break;
+	default:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    _mm_set1_ps(source->value[source->component[component]]);
+	    break;
+    }
+
+    fast_fragment_simd_apply_modifiers(source, result);
+}
+
+FAST_FRAGMENT_SIMD_INLINE void
+fast_fragment_simd_fetch_derivative(
+    const struct gl_fast_source *source,
+    const struct gl_program_machine *machine,
+    const struct gl_fast_fragment_simd_machine *state,
+    GLboolean xDerivative,
+    __m128 result[4])
+{
+    const GLuint input = source->index;
+    GLuint component;
+
+    if (input >= machine->NumDeriv) {
+	for (component = 0; component < 4; ++component)
+	    result[component] = _mm_setzero_ps();
+    } else {
+	const GLfloat (*derivative)[4] =
+	    xDerivative ? machine->DerivX : machine->DerivY;
+	const GLfloat dw = derivative[FRAG_ATTRIB_WPOS][3];
+	const __m128 invQ =
+	    _mm_div_ps(_mm_set1_ps(1.0F),
+		       state->inputs[FRAG_ATTRIB_WPOS][3]);
+	const __m128 dW = _mm_set1_ps(dw);
+
+	for (component = 0; component < 4; ++component) {
+	    const GLuint selected = source->component[component];
+	    result[component] =
+		_mm_mul_ps(
+		    _mm_sub_ps(_mm_set1_ps(derivative[input][selected]),
+			       _mm_mul_ps(
+				   state->inputs[input][selected], dW)),
+		    invQ);
+	}
+    }
+
+    fast_fragment_simd_apply_modifiers(source, result);
+}
+
+FAST_FRAGMENT_SIMD_INLINE void
+fast_fragment_simd_store_vector4(
+    const struct gl_fast_instruction *instruction,
+    struct gl_fast_fragment_simd_machine *state,
+    const __m128 value[4],
+    __m128 active)
+{
+    __m128 *destination;
+    GLubyte *valid;
+    const GLint activeBits = _mm_movemask_ps(active);
+    GLuint component;
+
+    if (!activeBits)
+	return;
+
+    if (instruction->destinationFile == PROGRAM_TEMPORARY) {
+	destination = state->temporaries[instruction->destinationIndex];
+	valid = state->temporaryValid + instruction->destinationIndex;
+    } else {
+	destination = state->outputs[instruction->destinationIndex];
+	valid = state->outputValid + instruction->destinationIndex;
+    }
+
+    for (component = 0; component < 4; ++component) {
+	const GLuint componentMask = 1u << component;
+	if (!(instruction->writeMask & componentMask))
+	    continue;
+	if (activeBits == 15 || !(*valid & componentMask))
+	    destination[component] = value[component];
+	else
+	    destination[component] = fast_fragment_simd_select(
+		active, value[component], destination[component]);
+	*valid |= componentMask;
+    }
+
+    if (instruction->condUpdate) {
+	for (component = 0; component < 4; ++component) {
+	    if (!(instruction->writeMask & (1u << component)))
+		continue;
+	    if (activeBits == 15)
+		state->conditionValues[component] = value[component];
+	    else
+		state->conditionValues[component] = fast_fragment_simd_select(
+		    active, value[component],
+		    state->conditionValues[component]);
+	}
+    }
+}
+
+FAST_FRAGMENT_SIMD_INLINE __m128
+fast_fragment_simd_test_condition(__m128 value, GLuint condition)
+{
+    const __m128 zero = _mm_setzero_ps();
+
+    switch (condition) {
+	case COND_EQ:
+	    return _mm_cmpeq_ps(value, zero);
+	case COND_NE:
+	    return _mm_cmpneq_ps(value, zero);
+	case COND_LT:
+	    return _mm_cmplt_ps(value, zero);
+	case COND_GE:
+	    return _mm_cmpge_ps(value, zero);
+	case COND_LE:
+	    return _mm_cmple_ps(value, zero);
+	case COND_GT:
+	    return _mm_cmpgt_ps(value, zero);
+	case COND_TR:
+	    return _mm_castsi128_ps(_mm_set1_epi32(-1));
+	case COND_FL:
+	    return zero;
+	default:
+	    return _mm_castsi128_ps(_mm_set1_epi32(-1));
+    }
+}
+
+FAST_FRAGMENT_SIMD_INLINE __m128
+fast_fragment_simd_eval_condition(
+    const struct gl_fast_fragment_simd_machine *state,
+    const struct gl_fast_instruction *instruction)
+{
+    const GLuint swizzle = instruction->condSwizzle;
+    const GLuint condition = instruction->condMask;
+    __m128 result = fast_fragment_simd_test_condition(
+	state->conditionValues[GET_SWZ(swizzle, 0)], condition);
+    result = _mm_or_ps(
+	result, fast_fragment_simd_test_condition(
+	    state->conditionValues[GET_SWZ(swizzle, 1)], condition));
+    result = _mm_or_ps(
+	result, fast_fragment_simd_test_condition(
+	    state->conditionValues[GET_SWZ(swizzle, 2)], condition));
+    result = _mm_or_ps(
+	result, fast_fragment_simd_test_condition(
+	    state->conditionValues[GET_SWZ(swizzle, 3)], condition));
+    return result;
+}
+
+#undef FAST_FRAGMENT_SIMD_INLINE
+#endif /* MESA_FAST_PROGRAM_SIMD */
+
+GLboolean
+_mesa_fast_fragment_simd_supported(const struct gl_program_fast *program)
+{
+    return program && program->fragmentSimdSupported;
+}
+
+GLboolean
+_mesa_execute_fast_fragment_program_simd(
+    const struct gl_program_fast *program,
+    const GLuint columns[4],
+    GLfloat output[4][4])
+{
+#if MESA_FAST_PROGRAM_SIMD
+    struct gl_fast_fragment_simd_machine state;
+    struct {
+	__m128 parent;
+	__m128 condition;
+    } ifStack[MAX_PROGRAM_CALL_DEPTH];
+    struct gl_program_machine *machine;
+    __m128 active = _mm_castsi128_ps(_mm_set1_epi32(-1));
+    GLuint ifDepth = 0;
+    GLuint attribute;
+    GLuint pc;
+
+    if (!program || !program->fragmentSimdSupported || !columns || !output)
+	return GL_FALSE;
+
+    machine = program->machine;
+    _mesa_bzero(state.temporaryValid, sizeof(state.temporaryValid));
+    _mesa_bzero(state.outputValid, sizeof(state.outputValid));
+    for (attribute = 0; attribute < 4; ++attribute)
+	state.conditionValues[attribute] = _mm_setzero_ps();
+    for (attribute = 0; attribute < FRAG_ATTRIB_MAX; ++attribute) {
+	GLuint component;
+	if (!(program->fragmentInputMask & (1u << attribute)))
+	    continue;
+	for (component = 0; component < 4; ++component) {
+	    state.inputs[attribute][component] =
+		_mm_set_ps(machine->Attribs[attribute][columns[3]][component],
+			   machine->Attribs[attribute][columns[2]][component],
+			   machine->Attribs[attribute][columns[1]][component],
+			   machine->Attribs[attribute][columns[0]][component]);
+	}
+    }
+
+    for (pc = 0; pc < program->count; ++pc) {
+	const struct gl_fast_instruction *instruction =
+	    program->instructions + pc;
+	__m128 a[4], b[4], c[4], result[4];
+	GLuint component;
+
+	switch (instruction->opcode) {
+	    case OPCODE_ABS:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		for (component = 0; component < 4; ++component)
+		    result[component] = fast_fragment_simd_abs(a[component]);
+		break;
+	    case OPCODE_ADD:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		for (component = 0; component < 4; ++component)
+		    result[component] = _mm_add_ps(a[component], b[component]);
+		break;
+	    case OPCODE_DDX:
+		fast_fragment_simd_fetch_derivative(
+		    instruction->source, machine, &state, GL_TRUE, result);
+		break;
+	    case OPCODE_DDY:
+		fast_fragment_simd_fetch_derivative(
+		    instruction->source, machine, &state, GL_FALSE, result);
+		break;
+	    case OPCODE_DP3: {
+		__m128 dot;
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		dot = _mm_add_ps(
+		    _mm_add_ps(_mm_mul_ps(a[0], b[0]),
+			       _mm_mul_ps(a[1], b[1])),
+		    _mm_mul_ps(a[2], b[2]));
+		for (component = 0; component < 4; ++component)
+		    result[component] = dot;
+		break;
+	    }
+	    case OPCODE_DP4: {
+		__m128 dot;
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		dot = _mm_add_ps(
+		    _mm_add_ps(_mm_mul_ps(a[0], b[0]),
+			       _mm_mul_ps(a[1], b[1])),
+		    _mm_add_ps(_mm_mul_ps(a[2], b[2]),
+			       _mm_mul_ps(a[3], b[3])));
+		for (component = 0; component < 4; ++component)
+		    result[component] = dot;
+		break;
+	    }
+	    case OPCODE_ELSE:
+		if (!ifDepth)
+		    return GL_FALSE;
+		active = _mm_andnot_ps(ifStack[ifDepth - 1].condition,
+				       ifStack[ifDepth - 1].parent);
+		continue;
+	    case OPCODE_END: {
+		GLfloat componentValues[4];
+		GLuint lane;
+		if (ifDepth ||
+		    state.outputValid[FRAG_RESULT_COLR] != WRITEMASK_XYZW)
+		    return GL_FALSE;
+		for (component = 0; component < 4; ++component) {
+		    _mm_storeu_ps(componentValues,
+				  state.outputs[FRAG_RESULT_COLR][component]);
+		    for (lane = 0; lane < 4; ++lane)
+			output[lane][component] = componentValues[lane];
+		}
+		return GL_TRUE;
+	    }
+	    case OPCODE_ENDIF:
+		if (!ifDepth)
+		    return GL_FALSE;
+		active = ifStack[--ifDepth].parent;
+		continue;
+	    case OPCODE_IF:
+		if (ifDepth >= MAX_PROGRAM_CALL_DEPTH)
+		    return GL_FALSE;
+		ifStack[ifDepth].parent = active;
+		ifStack[ifDepth].condition =
+		    fast_fragment_simd_eval_condition(&state, instruction);
+		active = _mm_and_ps(active, ifStack[ifDepth].condition);
+		++ifDepth;
+		continue;
+	    case OPCODE_MAD:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 2, &state, c);
+		for (component = 0; component < 4; ++component)
+		    result[component] =
+			_mm_add_ps(_mm_mul_ps(a[component], b[component]),
+				   c[component]);
+		break;
+	    case OPCODE_MAX:
+	    case OPCODE_MIN:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		for (component = 0; component < 4; ++component) {
+		    const __m128 select = instruction->opcode == OPCODE_MAX ?
+			_mm_cmpgt_ps(a[component], b[component]) :
+			_mm_cmplt_ps(a[component], b[component]);
+		    result[component] = fast_fragment_simd_select(
+			select, a[component], b[component]);
+		}
+		break;
+	    case OPCODE_MOV:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, result);
+		break;
+	    case OPCODE_MUL:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		for (component = 0; component < 4; ++component)
+		    result[component] = _mm_mul_ps(a[component], b[component]);
+		break;
+	    case OPCODE_NOP:
+		continue;
+	    case OPCODE_RCP: {
+		__m128 reciprocal;
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		reciprocal = _mm_div_ps(_mm_set1_ps(1.0F), a[0]);
+		for (component = 0; component < 4; ++component)
+		    result[component] = reciprocal;
+		break;
+	    }
+	    case OPCODE_RSQ: {
+		__m128 reciprocal;
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		reciprocal =
+		    _mm_div_ps(_mm_set1_ps(1.0F),
+			       _mm_sqrt_ps(fast_fragment_simd_abs(a[0])));
+		for (component = 0; component < 4; ++component)
+		    result[component] = reciprocal;
+		break;
+	    }
+	    case OPCODE_SEQ:
+	    case OPCODE_SGE:
+	    case OPCODE_SGT:
+	    case OPCODE_SLT:
+	    case OPCODE_SNE:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		for (component = 0; component < 4; ++component) {
+		    __m128 condition;
+		    if (instruction->opcode == OPCODE_SEQ)
+			condition = _mm_cmpeq_ps(a[component], b[component]);
+		    else if (instruction->opcode == OPCODE_SGE)
+			condition = _mm_cmpge_ps(a[component], b[component]);
+		    else if (instruction->opcode == OPCODE_SGT)
+			condition = _mm_cmpgt_ps(a[component], b[component]);
+		    else if (instruction->opcode == OPCODE_SLT)
+			condition = _mm_cmplt_ps(a[component], b[component]);
+		    else
+			condition = _mm_cmpneq_ps(a[component], b[component]);
+		    result[component] =
+			_mm_and_ps(condition, _mm_set1_ps(1.0F));
+		}
+		break;
+	    case OPCODE_SUB:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		for (component = 0; component < 4; ++component)
+		    result[component] = _mm_sub_ps(a[component], b[component]);
+		break;
+	    case OPCODE_XPD:
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source, &state, a);
+		fast_fragment_simd_fetch_vector4(
+		    instruction->source + 1, &state, b);
+		result[0] =
+		    _mm_sub_ps(_mm_mul_ps(a[1], b[2]),
+			       _mm_mul_ps(a[2], b[1]));
+		result[1] =
+		    _mm_sub_ps(_mm_mul_ps(a[2], b[0]),
+			       _mm_mul_ps(a[0], b[2]));
+		result[2] =
+		    _mm_sub_ps(_mm_mul_ps(a[0], b[1]),
+			       _mm_mul_ps(a[1], b[0]));
+		result[3] = _mm_set1_ps(1.0F);
+		break;
+	    default:
+		return GL_FALSE;
+	}
+	fast_fragment_simd_store_vector4(
+	    instruction, &state, result, active);
+    }
+
+    return GL_FALSE;
+#else
+    (void) program;
+    (void) columns;
+    (void) output;
+    return GL_FALSE;
+#endif
+}
+
+#define FAST_BATCH_WIDTH 4
+
+#if MESA_FAST_PROGRAM_SIMD
+
+struct gl_fast_vertex_simd_machine {
+    __m128 inputs[VERT_ATTRIB_MAX][4];
+    __m128 temporaries[MAX_PROGRAM_TEMPS][4];
+    __m128 outputs[MAX_PROGRAM_OUTPUTS][4];
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FAST_VERTEX_SIMD_INLINE \
+    static __inline__ __attribute__((always_inline))
+#elif defined(_MSC_VER) || defined(__MSC__)
+#define FAST_VERTEX_SIMD_INLINE static __forceinline
+#else
+#define FAST_VERTEX_SIMD_INLINE static INLINE
+#endif
+
+FAST_VERTEX_SIMD_INLINE void
+fast_vertex_simd_apply_modifiers(const struct gl_fast_source *source,
+				 __m128 value[4])
+{
+    const __m128 sign = _mm_set1_ps(-0.0F);
+    GLuint component;
+
+    if (source->modifiers & 1u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_xor_ps(value[component], sign);
+    }
+    if (source->modifiers & 2u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_andnot_ps(sign, value[component]);
+    }
+    if (source->modifiers & 4u) {
+	for (component = 0; component < 4; ++component)
+	    value[component] = _mm_xor_ps(value[component], sign);
+    }
+}
+
+FAST_VERTEX_SIMD_INLINE void
+fast_vertex_simd_fetch_vector4(
+    const struct gl_fast_source *source,
+    const struct gl_fast_vertex_simd_machine *state,
+    __m128 result[4])
+{
+    GLuint component;
+
+    switch (source->file) {
+	case PROGRAM_INPUT:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->inputs[source->index][source->component[component]];
+	    break;
+	case PROGRAM_TEMPORARY:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->temporaries[source->index]
+			[source->component[component]];
+	    break;
+	case PROGRAM_OUTPUT:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    state->outputs[source->index][source->component[component]];
+	    break;
+	default:
+	    for (component = 0; component < 4; ++component)
+		result[component] =
+		    _mm_set1_ps(source->value[source->component[component]]);
+	    break;
+    }
+    fast_vertex_simd_apply_modifiers(source, result);
+}
+
+FAST_VERTEX_SIMD_INLINE void
+fast_vertex_simd_store_vector4(
+    const struct gl_fast_instruction *instruction,
+    struct gl_fast_vertex_simd_machine *state,
+    const __m128 value[4])
+{
+    __m128 *destination =
+	instruction->destinationFile == PROGRAM_TEMPORARY ?
+	state->temporaries[instruction->destinationIndex] :
+	state->outputs[instruction->destinationIndex];
+    GLuint component;
+
+    for (component = 0; component < 4; ++component) {
+	if (instruction->writeMask & (1u << component))
+	    destination[component] = value[component];
+    }
+}
+
+/* SSE2 has no packed floor operation.  Keep Mesa's exact FLOORF behavior
+ * rather than using a range-limited float-to-int approximation; PoP snapping
+ * depends on this operation at large model coordinates. */
+FAST_VERTEX_SIMD_INLINE __m128
+fast_vertex_simd_floor(__m128 value)
+{
+    GLfloat lane[4];
+    _mm_storeu_ps(lane, value);
+    lane[0] = FLOORF(lane[0]);
+    lane[1] = FLOORF(lane[1]);
+    lane[2] = FLOORF(lane[2]);
+    lane[3] = FLOORF(lane[3]);
+    return _mm_loadu_ps(lane);
+}
+
+static GLuint
+fast_program_batch_simd(
+    const struct gl_program_fast *program,
+    GLuint count,
+    GLuint numInputs,
+    const GLuint *inputAttributes,
+    const GLuint *inputSizes,
+    const GLuint *inputStrides,
+    const GLubyte *const *inputData,
+    GLuint numOutputs,
+    const GLuint *outputAttributes,
+    GLubyte *const *outputData,
+    const GLuint *outputStrides)
+{
+    struct gl_fast_vertex_simd_machine state;
+    const GLuint batchCount = count - count % FAST_BATCH_WIDTH;
+    GLuint base;
+
+    if (!program || !program->batchSupported || !batchCount ||
+	(numInputs && (!inputAttributes || !inputSizes || !inputStrides ||
+		       !inputData)) ||
+	(numOutputs && (!outputAttributes || !outputData || !outputStrides)))
+	return 0;
+
+    for (base = 0; base < batchCount; base += FAST_BATCH_WIDTH) {
+	GLuint input;
+	GLuint outputIndex;
+	GLuint pc;
+
+	for (input = 0; input < numInputs; ++input) {
+	    const GLuint attribute = inputAttributes[input];
+	    const GLuint size = MIN2(inputSizes[input], 4);
+	    const GLubyte *data = inputData[input] + base * inputStrides[input];
+	    GLuint component;
+	    if (attribute >= VERT_ATTRIB_MAX)
+		return base;
+	    for (component = 0; component < 4; ++component) {
+		if (component < size) {
+		    state.inputs[attribute][component] =
+			_mm_set_ps(
+			    *(const GLfloat *)(data + 3 * inputStrides[input] +
+					       component * sizeof(GLfloat)),
+			    *(const GLfloat *)(data + 2 * inputStrides[input] +
+					       component * sizeof(GLfloat)),
+			    *(const GLfloat *)(data + inputStrides[input] +
+					       component * sizeof(GLfloat)),
+			    *(const GLfloat *)(data +
+					       component * sizeof(GLfloat)));
+		} else {
+		    state.inputs[attribute][component] =
+			_mm_set1_ps(component == 3 ? 1.0F : 0.0F);
+		}
+	    }
+	}
+
+	for (pc = 0; pc < program->count; ++pc) {
+	    const struct gl_fast_instruction *instruction =
+		program->instructions + pc;
+	    __m128 a[4], b[4], c[4], result[4];
+	    GLuint component;
+
+	    switch (instruction->opcode) {
+		case OPCODE_ABS:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			result[component] = fast_fragment_simd_abs(a[component]);
+		    break;
+		case OPCODE_ADD:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    _mm_add_ps(a[component], b[component]);
+		    break;
+		case OPCODE_DP3: {
+		    __m128 dot;
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    dot = _mm_add_ps(
+			_mm_add_ps(_mm_mul_ps(a[0], b[0]),
+				   _mm_mul_ps(a[1], b[1])),
+			_mm_mul_ps(a[2], b[2]));
+		    for (component = 0; component < 4; ++component)
+			result[component] = dot;
+		    break;
+		}
+		case OPCODE_DP4: {
+		    __m128 dot;
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    dot = _mm_add_ps(
+			_mm_add_ps(_mm_mul_ps(a[0], b[0]),
+				   _mm_mul_ps(a[1], b[1])),
+			_mm_add_ps(_mm_mul_ps(a[2], b[2]),
+				   _mm_mul_ps(a[3], b[3])));
+		    for (component = 0; component < 4; ++component)
+			result[component] = dot;
+		    break;
+		}
+		case OPCODE_END:
+		    pc = program->count;
+		    continue;
+		case OPCODE_FLR:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    fast_vertex_simd_floor(a[component]);
+		    break;
+		case OPCODE_FRC:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    _mm_sub_ps(a[component],
+				       fast_vertex_simd_floor(a[component]));
+		    break;
+		case OPCODE_MAD:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 2, &state, c);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    _mm_add_ps(
+				_mm_mul_ps(a[component], b[component]),
+				c[component]);
+		    break;
+		case OPCODE_MAX:
+		case OPCODE_MIN:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component) {
+			const __m128 select =
+			    instruction->opcode == OPCODE_MAX ?
+			    _mm_cmpgt_ps(a[component], b[component]) :
+			    _mm_cmplt_ps(a[component], b[component]);
+			result[component] = fast_fragment_simd_select(
+			    select, a[component], b[component]);
+		    }
+		    break;
+		case OPCODE_MOV:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, result);
+		    break;
+		case OPCODE_MUL:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    _mm_mul_ps(a[component], b[component]);
+		    break;
+		case OPCODE_NOP:
+		    continue;
+		case OPCODE_RCP: {
+		    __m128 reciprocal;
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    reciprocal = _mm_div_ps(_mm_set1_ps(1.0F), a[0]);
+		    for (component = 0; component < 4; ++component)
+			result[component] = reciprocal;
+		    break;
+		}
+		case OPCODE_SEQ:
+		case OPCODE_SGE:
+		case OPCODE_SLT:
+		case OPCODE_SNE:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component) {
+			__m128 condition;
+			if (instruction->opcode == OPCODE_SEQ)
+			    condition =
+				_mm_cmpeq_ps(a[component], b[component]);
+			else if (instruction->opcode == OPCODE_SGE)
+			    condition =
+				_mm_cmpge_ps(a[component], b[component]);
+			else if (instruction->opcode == OPCODE_SLT)
+			    condition =
+				_mm_cmplt_ps(a[component], b[component]);
+			else
+			    condition =
+				_mm_cmpneq_ps(a[component], b[component]);
+			result[component] =
+			    _mm_and_ps(condition, _mm_set1_ps(1.0F));
+		    }
+		    break;
+		case OPCODE_SUB:
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source, &state, a);
+		    fast_vertex_simd_fetch_vector4(
+			instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			result[component] =
+			    _mm_sub_ps(a[component], b[component]);
+		    break;
+		default:
+		    return base;
+	    }
+	    fast_vertex_simd_store_vector4(instruction, &state, result);
+	}
+
+	for (outputIndex = 0; outputIndex < numOutputs; ++outputIndex) {
+	    const GLuint attribute = outputAttributes[outputIndex];
+	    GLfloat componentValues[4][FAST_BATCH_WIDTH];
+	    GLuint component;
+	    GLuint lane;
+	    if (attribute >= MAX_PROGRAM_OUTPUTS)
+		return base;
+	    for (component = 0; component < 4; ++component)
+		_mm_storeu_ps(componentValues[component],
+			      state.outputs[attribute][component]);
+	    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+		GLfloat *destination = (GLfloat *)
+		    (outputData[outputIndex] +
+		     (base + lane) * outputStrides[outputIndex]);
+		destination[0] = componentValues[0][lane];
+		destination[1] = componentValues[1][lane];
+		destination[2] = componentValues[2][lane];
+		destination[3] = componentValues[3][lane];
+	    }
+	}
+    }
+    return batchCount;
+}
+
+#undef FAST_VERTEX_SIMD_INLINE
+#endif /* MESA_FAST_PROGRAM_SIMD */
+
+/* Component-major storage lets the compiler operate on four independent
+ * vertices with one host vector instruction.  The state is deliberately
+ * local to one call: uniforms remain borrowed from the retained scalar
+ * machine, while invocation-local registers never escape this function. */
+struct gl_fast_batch_machine {
+    GLfloat inputs[VERT_ATTRIB_MAX][4][FAST_BATCH_WIDTH];
+    GLfloat temporaries[MAX_PROGRAM_TEMPS][4][FAST_BATCH_WIDTH];
+    GLfloat outputs[MAX_PROGRAM_OUTPUTS][4][FAST_BATCH_WIDTH];
+};
+
+static INLINE void
+fast_batch_fetch_vector4(const struct gl_fast_source *source,
+			 const struct gl_fast_batch_machine *state,
+			 GLfloat result[4][FAST_BATCH_WIDTH])
+{
+    GLuint component;
+    GLuint lane;
+
+    switch (source->file) {
+	case PROGRAM_INPUT:
+	    for (component = 0; component < 4; ++component) {
+		const GLuint selected = source->component[component];
+		for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		    result[component][lane] =
+			state->inputs[source->index][selected][lane];
+	    }
+	    break;
+	case PROGRAM_TEMPORARY:
+	    for (component = 0; component < 4; ++component) {
+		const GLuint selected = source->component[component];
+		for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		    result[component][lane] =
+			state->temporaries[source->index][selected][lane];
+	    }
+	    break;
+	case PROGRAM_OUTPUT:
+	    for (component = 0; component < 4; ++component) {
+		const GLuint selected = source->component[component];
+		for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		    result[component][lane] =
+			state->outputs[source->index][selected][lane];
+	    }
+	    break;
+	default:
+	    for (component = 0; component < 4; ++component) {
+		const GLfloat value =
+		    source->value[source->component[component]];
+		for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		    result[component][lane] = value;
+	    }
+	    break;
+    }
+
+    if (source->modifiers & 1u) {
+	for (component = 0; component < 4; ++component)
+	    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		result[component][lane] = -result[component][lane];
+    }
+    if (source->modifiers & 2u) {
+	for (component = 0; component < 4; ++component)
+	    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		result[component][lane] = FABSF(result[component][lane]);
+    }
+    if (source->modifiers & 4u) {
+	for (component = 0; component < 4; ++component)
+	    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+		result[component][lane] = -result[component][lane];
+    }
+}
+
+static INLINE void
+fast_batch_store_vector4(const struct gl_fast_instruction *instruction,
+			 struct gl_fast_batch_machine *state,
+			 const GLfloat value[4][FAST_BATCH_WIDTH])
+{
+    GLfloat (*destination)[FAST_BATCH_WIDTH];
+    GLuint component;
+    GLuint lane;
+
+    if (instruction->destinationFile == PROGRAM_TEMPORARY)
+	destination = state->temporaries[instruction->destinationIndex];
+    else if (instruction->destinationFile == PROGRAM_OUTPUT)
+	destination = state->outputs[instruction->destinationIndex];
+    else
+	return;
+
+    for (component = 0; component < 4; ++component) {
+	if (!(instruction->writeMask & (1u << component)))
+	    continue;
+	for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+	    destination[component][lane] = value[component][lane];
+    }
+}
+
+GLuint
+_mesa_execute_fast_program_batch(
+    const struct gl_program_fast *program,
+    GLuint count,
+    GLuint numInputs,
+    const GLuint *inputAttributes,
+    const GLuint *inputSizes,
+    const GLuint *inputStrides,
+    const GLubyte *const *inputData,
+    GLuint numOutputs,
+    const GLuint *outputAttributes,
+    GLubyte *const *outputData,
+    const GLuint *outputStrides)
+{
+#if MESA_FAST_PROGRAM_SIMD
+    return fast_program_batch_simd(
+	program, count, numInputs, inputAttributes, inputSizes, inputStrides,
+	inputData, numOutputs, outputAttributes, outputData, outputStrides);
+#else
+    struct gl_fast_batch_machine state;
+    const GLuint batchCount = count - count % FAST_BATCH_WIDTH;
+    GLuint base;
+
+    if (!program || !program->batchSupported || !batchCount ||
+	(numInputs && (!inputAttributes || !inputSizes || !inputStrides ||
+		       !inputData)) ||
+	(numOutputs && (!outputAttributes || !outputData || !outputStrides)))
+	return 0;
+
+    for (base = 0; base < batchCount; base += FAST_BATCH_WIDTH) {
+	GLuint input;
+	GLuint output;
+	GLuint pc;
+
+	for (input = 0; input < numInputs; ++input) {
+	    const GLuint attribute = inputAttributes[input];
+	    const GLuint size = MIN2(inputSizes[input], 4);
+	    GLuint lane;
+	    GLuint component;
+	    if (attribute >= VERT_ATTRIB_MAX)
+		return base;
+	    for (component = 0; component < 4; ++component) {
+		for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+		    const GLfloat *source = (const GLfloat *)
+			(inputData[input] +
+			 (base + lane) * inputStrides[input]);
+		    state.inputs[attribute][component][lane] =
+			component < size ? source[component] :
+			(component == 3 ? 1.0F : 0.0F);
+		}
+	    }
+	}
+
+	for (pc = 0; pc < program->count; ++pc) {
+	    const struct gl_fast_instruction *instruction =
+		program->instructions + pc;
+	    GLfloat a[4][FAST_BATCH_WIDTH];
+	    GLfloat b[4][FAST_BATCH_WIDTH];
+	    GLfloat c[4][FAST_BATCH_WIDTH];
+	    GLfloat result[4][FAST_BATCH_WIDTH];
+	    GLuint component;
+	    GLuint lane;
+
+	    switch (instruction->opcode) {
+		case OPCODE_ABS:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				FABSF(a[component][lane]);
+		    break;
+		case OPCODE_ADD:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				a[component][lane] + b[component][lane];
+		    break;
+		case OPCODE_DP3:
+		case OPCODE_DP4: {
+		    const GLuint components =
+			instruction->opcode == OPCODE_DP3 ? 3 : 4;
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+			GLfloat dot = 0.0F;
+			for (component = 0; component < components; ++component)
+			    dot += a[component][lane] * b[component][lane];
+			for (component = 0; component < 4; ++component)
+			    result[component][lane] = dot;
+		    }
+		    break;
+		}
+		case OPCODE_END:
+		    pc = program->count;
+		    continue;
+		case OPCODE_FLR:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				FLOORF(a[component][lane]);
+		    break;
+		case OPCODE_FRC:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				a[component][lane] -
+				FLOORF(a[component][lane]);
+		    break;
+		case OPCODE_MAD:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    fast_batch_fetch_vector4(instruction->source + 2, &state, c);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				a[component][lane] * b[component][lane] +
+				c[component][lane];
+		    break;
+		case OPCODE_MAX:
+		case OPCODE_MIN:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				instruction->opcode == OPCODE_MAX ?
+				MAX2(a[component][lane], b[component][lane]) :
+				MIN2(a[component][lane], b[component][lane]);
+		    break;
+		case OPCODE_MOV:
+		    fast_batch_fetch_vector4(instruction->source, &state, result);
+		    break;
+		case OPCODE_MUL:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				a[component][lane] * b[component][lane];
+		    break;
+		case OPCODE_NOP:
+		    continue;
+		case OPCODE_RCP:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+			const GLfloat reciprocal = 1.0F / a[0][lane];
+			for (component = 0; component < 4; ++component)
+			    result[component][lane] = reciprocal;
+		    }
+		    break;
+		case OPCODE_SEQ:
+		case OPCODE_SGE:
+		case OPCODE_SLT:
+		case OPCODE_SNE:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component) {
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+			    const GLfloat av = a[component][lane];
+			    const GLfloat bv = b[component][lane];
+			    GLboolean condition;
+			    if (instruction->opcode == OPCODE_SEQ)
+				condition = av == bv;
+			    else if (instruction->opcode == OPCODE_SGE)
+				condition = av >= bv;
+			    else if (instruction->opcode == OPCODE_SLT)
+				condition = av < bv;
+			    else
+				condition = av != bv;
+			    result[component][lane] =
+				condition ? 1.0F : 0.0F;
+			}
+		    }
+		    break;
+		case OPCODE_SUB:
+		    fast_batch_fetch_vector4(instruction->source, &state, a);
+		    fast_batch_fetch_vector4(instruction->source + 1, &state, b);
+		    for (component = 0; component < 4; ++component)
+			for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane)
+			    result[component][lane] =
+				a[component][lane] - b[component][lane];
+		    break;
+		default:
+		    return base;
+	    }
+	    fast_batch_store_vector4(instruction, &state, result);
+	}
+
+	for (output = 0; output < numOutputs; ++output) {
+	    const GLuint attribute = outputAttributes[output];
+	    GLuint lane;
+	    if (attribute >= MAX_PROGRAM_OUTPUTS)
+		return base;
+	    for (lane = 0; lane < FAST_BATCH_WIDTH; ++lane) {
+		GLfloat *destination = (GLfloat *)
+		    (outputData[output] +
+		     (base + lane) * outputStrides[output]);
+		destination[0] = state.outputs[attribute][0][lane];
+		destination[1] = state.outputs[attribute][1][lane];
+		destination[2] = state.outputs[attribute][2][lane];
+		destination[3] = state.outputs[attribute][3][lane];
+	    }
+	}
+    }
+    return batchCount;
+#endif
+}
+
+#undef FAST_BATCH_WIDTH
 
 /**
  * Execute the given vertex/fragment program.

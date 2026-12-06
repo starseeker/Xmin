@@ -50,6 +50,19 @@
 
 typedef void (*_glapi_warning_func)(void *ctx, const char *str, ...);
 
+/*
+ * glapi.h is commonly included before glthread.h (context.h is one such
+ * path).  Establish the same THREADS feature test here so
+ * GET_CURRENT_CONTEXT() never gets compiled in single-thread-only form for
+ * a threaded build.  Once _glapi_check_multithread() selects per-thread
+ * storage, core entry points must use the synchronized getter to obtain
+ * their own context rather than the original thread's global pointer.
+ */
+#if (defined(PTHREADS) || defined(SOLARIS_THREADS) || \
+     defined(WIN32_THREADS) || defined(USE_XTHREADS)) && !defined(THREADS)
+# define THREADS
+#endif
+
 
 #if defined(USE_MGL_NAMESPACE)
 #define _glapi_set_dispatch _mglapi_set_dispatch
@@ -80,7 +93,7 @@ extern void *_glapi_Context;
 extern struct _glapi_table *_glapi_Dispatch;
 
 # ifdef THREADS
-#  define GET_CURRENT_CONTEXT(C)  GLcontext *C = (GLcontext *) (_glapi_Context ? _glapi_Context : _glapi_get_context())
+#  define GET_CURRENT_CONTEXT(C)  GLcontext *C = (GLcontext *) _glapi_get_context()
 # else
 #  define GET_CURRENT_CONTEXT(C)  GLcontext *C = (GLcontext *) _glapi_Context
 # endif

@@ -27,7 +27,7 @@ struct table {
     slang_variable **Vars;  /* array [NumVars] */
 
     TempState Temps[MAX_PROGRAM_TEMPS * 4];  /* per-component state */
-    int ValSize[MAX_PROGRAM_TEMPS];     /* For debug only */
+    int ValSize[MAX_PROGRAM_TEMPS * 4]; /* Allocation size at its first component */
 
     struct table *Parent;  /** Parent scope table */
 };
@@ -73,7 +73,7 @@ _slang_delete_var_table(slang_var_table *vt)
  * XXX we should take a maxTemps parameter to indicate how many temporaries
  * are available for the current shader/program target.
  */
-void
+GLboolean
 _slang_push_var_table(slang_var_table *vt)
 {
     struct table *t = (struct table *) _slang_alloc(sizeof(struct table));
@@ -87,7 +87,9 @@ _slang_push_var_table(slang_var_table *vt)
 	}
 	vt->Top = t;
 	if (dbg) printf("Pushing level %d\n", t->Level);
+        return GL_TRUE;
     }
+    return GL_FALSE;
 }
 
 
@@ -116,7 +118,10 @@ _slang_pop_var_table(slang_var_table *vt)
 	else
 	    comp = 0;
 
-	assert(store->Index >= 0);
+        /* A variable may have been registered before register allocation
+         * failed. It owns no register range in that case. */
+        if (store->Index < 0)
+            continue;
 	for (j = 0; j < store->Size; j++) {
 	    assert(t->Temps[store->Index * 4 + j + comp] == VAR);
 	    t->Temps[store->Index * 4 + j + comp] = FREE;
@@ -149,7 +154,7 @@ _slang_pop_var_table(slang_var_table *vt)
 /**
  * Add a new variable to the given symbol table.
  */
-void
+GLboolean
 _slang_add_variable(slang_var_table *vt, slang_variable *v)
 {
     struct table *t;
@@ -157,12 +162,16 @@ _slang_add_variable(slang_var_table *vt, slang_variable *v)
     t = vt->Top;
     assert(t);
     if (dbg) printf("Adding var %s\n", (char *) v->a_name);
-    t->Vars = (slang_variable **)
-	      _slang_realloc(t->Vars,
-			     t->NumVars * sizeof(slang_variable *),
-			     (t->NumVars + 1) * sizeof(slang_variable *));
-    t->Vars[t->NumVars] = v;
-    t->NumVars++;
+    {
+        slang_variable **vars = (slang_variable **) _slang_realloc(t->Vars,
+                                  t->NumVars * sizeof(*vars),
+                                  (t->NumVars + 1) * sizeof(*vars));
+        if (!vars)
+            return GL_FALSE;
+        t->Vars = vars;
+        t->Vars[t->NumVars++] = v;
+    }
+    return GL_TRUE;
 }
 
 
@@ -202,6 +211,9 @@ alloc_reg(slang_var_table *vt, GLint size, GLboolean isTemp)
     GLuint i, j;
     assert(size > 0); /* number of floats */
 
+    if ((GLuint) size > vt->MaxRegisters * 4)
+        return -1;
+
     for (i = 0; i <= vt->MaxRegisters * 4 - size; i += step) {
 	GLuint found = 0;
 	for (j = 0; j < (GLuint)size; j++) {
@@ -215,8 +227,10 @@ alloc_reg(slang_var_table *vt, GLint size, GLboolean isTemp)
 	    /* found block of size free regs */
 	    if (size > 1)
 		assert(i % 4 == 0);
-	    for (j = 0; j < (GLuint)size; j++)
-		t->Temps[i + j] = isTemp ? TEMP : VAR;
+            for (j = 0; j < (GLuint)size; j++) {
+                t->Temps[i + j] = isTemp ? TEMP : VAR;
+                t->ValSize[i + j] = 0;
+            }
 	    t->ValSize[i] = size;
 	    return i;
 	}
@@ -320,7 +334,9 @@ _slang_is_temp(const slang_var_table *vt, const slang_ir_storage *store)
     else
 	comp = GET_SWZ(store->Swizzle, 0);
 
-    if (t->Temps[store->Index * 4 + comp] == TEMP)
+    /* A field/element view does not own its enclosing temporary block. */
+    if (t->Temps[store->Index * 4 + comp] == TEMP &&
+        t->ValSize[store->Index * 4 + comp] == store->Size)
 	return GL_TRUE;
     else
 	return GL_FALSE;
