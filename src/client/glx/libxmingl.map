@@ -1,0 +1,8 @@
+{
+  global:
+    gl*;
+    xminGlx*;
+    xminOSMesa*;
+  local:
+    *;
+};

@@ -1,6 +1,46 @@
 set(xmin_client_gl_include "${CMAKE_CURRENT_SOURCE_DIR}/include")
 find_package(Threads REQUIRED)
 
+# Context APIs need their own namespace even though libGL must export gl*.
+# Keep source callers using the standard OSMesa names through this header.
+set(xmin_client_osmesa_include "${PROJECT_BINARY_DIR}/generated/client-gl")
+set(xmin_osmesa_api_names
+  OSMesaCreateContext
+  OSMesaCreateContextExt
+  OSMesaDestroyContext
+  OSMesaMakeCurrent
+  OSMesaMakeCurrentSeparate
+  OSMesaGetCurrentContext
+  OSMesaPixelStore
+  OSMesaGetIntegerv
+  OSMesaGetDepthBuffer
+  OSMesaGetColorBuffer
+  OSMesaGetProcAddress
+  OSMesaColorClamp
+  OSMesaFXAAEnable
+)
+set(xmin_osmesa_aliases "")
+foreach(xmin_api IN LISTS xmin_osmesa_api_names)
+  string(APPEND xmin_osmesa_aliases "#define ${xmin_api} xmin${xmin_api}\n")
+endforeach()
+configure_file(
+  "${PROJECT_SOURCE_DIR}/third_party/osmesa/include/OSMesa/osmesa.h"
+  "${xmin_client_osmesa_include}/OSMesa/osmesa_api.h"
+  COPYONLY
+)
+file(CONFIGURE OUTPUT "${xmin_client_osmesa_include}/OSMesa/osmesa.h" CONTENT [=[
+#ifndef XMIN_CLIENT_OSMESA_H
+#define XMIN_CLIENT_OSMESA_H
+
+/* Namespaced software clients retain their own provider's context API. */
+#ifndef USE_MGL_NAMESPACE
+@xmin_osmesa_aliases@#endif
+
+#include "osmesa_api.h"
+
+#endif
+]=] @ONLY)
+
 # Keep the project-owned ABI adapter under the normal warning policy. The
 # renderer sources themselves are an upstream target below.
 add_library(xmin_glx_client_api OBJECT xmin_glx_client.cpp)
@@ -12,6 +52,7 @@ target_compile_definitions(xmin_glx_client_api PRIVATE
   _POSIX_C_SOURCE=200809L
 )
 target_include_directories(xmin_glx_client_api PRIVATE
+  "${xmin_client_osmesa_include}"
   "${xmin_client_gl_include}"
   "${PROJECT_SOURCE_DIR}/src/client/x11/include"
   "${PROJECT_BINARY_DIR}/generated"
@@ -69,6 +110,7 @@ else()
 endif()
 target_include_directories(xmin_gl_client
   PUBLIC
+    "$<BUILD_INTERFACE:${xmin_client_osmesa_include}>"
     "$<BUILD_INTERFACE:${xmin_client_gl_include}>"
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/client/x11/include>"
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/osmesa/include>"
@@ -124,6 +166,13 @@ if(APPLE)
   target_link_options(xmin_gl_client PRIVATE "LINKER:-undefined,dynamic_lookup")
 endif()
 
+if(UNIX AND NOT APPLE)
+  target_link_options(xmin_gl_client PRIVATE
+    "LINKER:--version-script,${CMAKE_CURRENT_SOURCE_DIR}/libxmingl.map")
+  set_property(TARGET xmin_gl_client APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/libxmingl.map")
+endif()
+
 if(XMIN_ENABLE_INSTALL)
   install(TARGETS xmin_gl_client
     EXPORT XminTargets
@@ -154,7 +203,8 @@ if(XMIN_ENABLE_INSTALL)
   install(FILES
     "${PROJECT_SOURCE_DIR}/third_party/osmesa/include/OSMesa/gl.h"
     "${PROJECT_SOURCE_DIR}/third_party/osmesa/include/OSMesa/glext.h"
-    "${PROJECT_SOURCE_DIR}/third_party/osmesa/include/OSMesa/osmesa.h"
+    "${xmin_client_osmesa_include}/OSMesa/osmesa.h"
+    "${xmin_client_osmesa_include}/OSMesa/osmesa_api.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/OSMesa"
     COMPONENT Development
   )

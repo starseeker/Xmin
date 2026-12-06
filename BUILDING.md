@@ -186,6 +186,12 @@ the package as `Xmin_FONT_FILES`. The Qt integration deploys those files into
 Qt's normal no-fontconfig font directory. See `patches/qt/README.md` for the
 validated Qt configuration.
 
+The client GL library keeps its Mesa context API under `xminOSMesa*` names
+and hides Mesa internals on ELF platforms. Its installed OSMesa header maps
+the standard context API names for source compatibility. This lets another
+OSMesa provider coexist without sharing contexts or dispatch state. Clients
+using `USE_MGL_NAMESPACE` retain their software provider's context API.
+
 On Unix-like hosts with `SCM_RIGHTS`, the XCB client bridge lets `Xmin::GL`
 allocate an MIT-SHM segment, render OSMesa directly into a shared pixmap, and
 submit that pixmap through Present. Xmin copies the completed pixels once into

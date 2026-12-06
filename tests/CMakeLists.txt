@@ -365,6 +365,20 @@ endif()
 if(TARGET Xmin::gl_client)
   find_package(Threads REQUIRED)
 
+  add_library(xmin_foreign_osmesa SHARED glx/foreign_osmesa.c)
+  target_compile_features(xmin_foreign_osmesa PRIVATE c_std_11)
+  target_compile_definitions(xmin_foreign_osmesa PRIVATE GL_DLL_EXPORTS)
+  target_include_directories(xmin_foreign_osmesa SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/osmesa/include")
+  xmin_enable_warnings(xmin_foreign_osmesa)
+
+  add_executable(xmin_osmesa_coexist glx/osmesa_coexist.c)
+  target_compile_features(xmin_osmesa_coexist PRIVATE c_std_11)
+  target_link_libraries(xmin_osmesa_coexist PRIVATE
+    xmin_foreign_osmesa Xmin::gl_client)
+  xmin_enable_warnings(xmin_osmesa_coexist)
+  add_test(NAME xmin.osmesa-coexist COMMAND xmin_osmesa_coexist)
+
   add_executable(xmin_osmesa_separate glx/osmesa_separate.c)
   target_compile_features(xmin_osmesa_separate PRIVATE c_std_11)
   target_link_libraries(xmin_osmesa_separate PRIVATE Xmin::gl_client)
